@@ -221,6 +221,23 @@ try {
   await check();
   assert.equal((await allowed(parent)).length, anyBefore + 1, 'Any variant condition repeated without leaving the qualifying state.');
 
+  // Exact and Any variant watches must each enter once, even if a rapid
+  // price reversal straddles a restart while the sibling remains available.
+  const returningPrice='$290.00'; // First a change from $250, then a return to the retained $290.
+  for (let cycle=0; cycle<2; cycle++) {
+    await observe({status:'SoldOut'},2);
+    const exactCount=queueRows(black).length, parentCount=queueRows(parent).length;
+    await observe({status:'Available',displayPrice:'$350.00'});
+    await observe({displayPrice:returningPrice});
+    assert.equal(queueRows(black).length,exactCount);
+    assert.equal(queueRows(parent).length,parentCount);
+    await stop(); await start(); await check();
+    assert.equal(queueRows(black).length,exactCount+1);
+    assert.equal(queueRows(parent).length,parentCount+1);
+    const alert=JSON.parse(queueRows(parent).at(-1).payload_json);
+    assert.equal(alert.sourceSlug,black);assert.equal(alert.price,returningPrice);
+  }
+
   const retainedHistory = (await details()).history.length;
   await request('/api/watch/bulk', { action:'purchased',slugs:[black] });
   assert.ok((await details()).product.watchRule.purchasedAt);

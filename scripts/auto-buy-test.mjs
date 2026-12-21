@@ -107,6 +107,25 @@ try {
   assert.equal(collections.find(c=>c.id===c1.collectionId).items[0].purchasedQuantity,2);
   assert.equal(collections.find(c=>c.id===c2.collectionId).items[0].purchasedQuantity,0);
   assert.equal((await request(`/api/products/${encodeURIComponent(slug)}`)).product.watchRule.purchasedAt,null);
+  // No intervening heartbeat, status read or Store check may be needed to revoke intent.
+  const itemPath='/api/collections/'+c2.collectionId+'/items/'+encodeURIComponent(slug);
+  const verifyInvalidation=async(change,undo,collection=false)=>{
+    const rule=(await arm('us',collection?{collectionId:c2.collectionId,quantity:2}:{})).rule;
+    await check();
+    await change();
+    await undo();
+    const row=readDb(db=>db.prepare('SELECT state FROM auto_buy_rules WHERE id=?').get(rule.id));
+    assert.equal(row.state,'paused','Eligibility reversal revived a purchase authorization');
+    assert.equal(readDb(db=>db.prepare("SELECT COUNT(*) AS n FROM auto_buy_attempts WHERE rule_id=? AND state IN ('queued','preparing')").get(rule.id).n),0);
+    await check(); assert.equal(await claim(),null);
+  };
+  const bulk=action=>request('/api/watch/bulk',{action,slugs:[slug]});
+  await verifyInvalidation(()=>request(itemPath,{quantity:1},'PUT'),()=>request(itemPath,{quantity:3},'PUT'),true);
+  await verifyInvalidation(()=>request('/api/collections/'+c2.collectionId,{archived:true},'PUT'),()=>request('/api/collections/'+c2.collectionId,{archived:false},'PUT'),true);
+  await verifyInvalidation(()=>request(itemPath,undefined,'DELETE'),()=>request(itemPath,{quantity:3}),true);
+  await verifyInvalidation(()=>bulk('purchased'),()=>bulk('wanted'));
+  await verifyInvalidation(()=>bulk('remove'),()=>request('/api/watch',{slug}));
+  await verifyInvalidation(()=>request('/api/watch/'+encodeURIComponent(slug),undefined,'DELETE'),()=>request('/api/watch',{slug}));
   // Manual purchase/watch removal invalidates pending authorization at the gate.
   await arm();await check();a=await claim();await request(`/api/watch/${encodeURIComponent(slug)}`,undefined,'DELETE');
   await worker(`attempts/${a.id}/authorize`,proof(a),409);
@@ -119,7 +138,10 @@ try {
   readDb(db=>{db.exec('PRAGMA busy_timeout=5000');const r=db.prepare('SELECT config_json FROM auto_buy_rules WHERE id=?').get(a.ruleId);const c=JSON.parse(r.config_json);c.expiresAt=new Date(Date.now()-1000).toISOString();db.prepare('UPDATE auto_buy_rules SET config_json=? WHERE id=?').run(JSON.stringify(c),a.ruleId);});
   await worker(`attempts/${a.id}/authorize`,proof(a),409);assert.equal((await status()).rules.find(r=>r.id===a.ruleId).state,'expired');
   await arm();
-  const incompatible={format:'GearBeaconBackup',formatVersion:10,regions:{eu:{watchlist:[],products:{},events:[]}},settings:{}};
+  const incompatible=await request('/api/data/export');
+  incompatible.activeRegions=['eu'];
+  incompatible.regions={eu:{watchlist:[],watchCreatedAt:{},watchRules:{},products:{},events:[],conditionState:[],collections:[],monitoringCoverage:[],inventoryHistory:[],productHistory:[]}};
+  incompatible.autoBuy.rules=[];
   await request('/api/data/import',{backup:incompatible},'POST',400);
   assert.equal((await status()).rules.find(r=>r.region==='us' && r.slug===slug).state,'armed','Rejected inactive-region import paused an existing purchase rule.');
   assert.ok((await status()).connection,'Rejected inactive-region import disconnected the companion.');
@@ -127,7 +149,7 @@ try {
   assert.ok(exported.autoBuy.rules.every(r=>r.state!=='armed'));assert.ok(!JSON.stringify(exported).includes(token));
   await request('/api/data/backup',{});
   const backup=readDb(db=>db.prepare("SELECT filename FROM backup_log WHERE status='validated' ORDER BY id DESC LIMIT 1").get().filename);
-  const copy=new DatabaseSync(join(dataDir,'backups',backup),{readOnly:true});
+  const copy=new DatabaseSync(join(dataDir,'mock-backups',backup),{readOnly:true});
   try {assert.equal(copy.prepare('SELECT COUNT(*) AS n FROM auto_buy_connection').get().n,0);assert.equal(copy.prepare("SELECT COUNT(*) AS n FROM auto_buy_rules WHERE state='armed'").get().n,0);}finally{copy.close();}
   await request('/api/data/import',{backup:exported});assert.equal((await status()).connection,null);assert.ok((await status()).rules.every(r=>r.state!=='armed'));
   const support=JSON.stringify(await request('/api/operations/support-bundle'));

@@ -1,4 +1,4 @@
-// GearBeacon v1.4.2 backend
+// GearBeacon v1.4.5 backend
 // Private, owner-operated stock monitoring for local and self-hosted installs.
 // @ts-nocheck
 
@@ -15,11 +15,14 @@ const { execFileSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { renderEmail, buildMimeEmail, numericPrice } = require('./email');
 const { createAutoBuy, AUTO_BUY_SCHEMA, neutralizeAutoBuyBackup } = require('./autobuy');
+const { planDelivery } = require('./delivery');
+const { monitoring } = require('./monitoring');
+const { validateBackupShape } = require('./recovery');
 const { createOwnerSecurity } = require('./security');
 const { secureDataDirectory, loadProtectedKey } = require('./key-protection');
 const { notificationFetch, normalizePrivateHosts, fetchWithTimeout } = require('./outbound');
 
-const APP_VERSION = '1.4.2';
+const APP_VERSION = '1.4.5';
 const DATABASE_SCHEMA_VERSION = 15;
 const STORE_BASE = 'https://store.ui.com';
 const REGIONS = {
@@ -165,7 +168,7 @@ function defaultUserDataDir() {
 }
 
 const USER_DATA_DIR = defaultUserDataDir();
-const BACKUP_DIR = path.join(USER_DATA_DIR, 'backups');
+const BACKUP_DIR = path.join(USER_DATA_DIR, MOCK_MODE ? 'mock-backups' : 'backups');
 const DB_FILE = path.join(USER_DATA_DIR, MOCK_MODE ? 'gearbeacon.mock.sqlite3' : 'gearbeacon.sqlite3');
 const SECRET_KEY_FILE = path.join(USER_DATA_DIR, 'secrets.key');
 fs.mkdirSync(USER_DATA_DIR, { recursive: true, mode: 0o700 });
@@ -358,6 +361,23 @@ function cancelDeliveryJob(row, reason) {
   logNotification(row.event_id, row.channel, 'cancelled', reason);
 }
 
+function cancelWatchDeliveries(region, slug, purchased = false) {
+  const keepGlobal = !purchased && notificationPreferences().allActivity;
+  db.prepare(`UPDATE notification_queue SET status='cancelled',last_error=?,updated_at=?
+    WHERE region=? AND status IN ('pending','failed','processing') AND json_extract(payload_json,'$.slug')=?
+    AND json_extract(payload_json,'$.watchedAtDetection')=1
+    AND (?=0 OR COALESCE(json_extract(payload_json,'$.allActivityRoute'),0)=0)`)
+    .run(purchased ? 'Watch purchased.' : 'Watch paused or removed.', isoNow(), region, slug, keepGlobal ? 1 : 0);
+}
+
+function watchDeliveryInactive(event, region) {
+  if (!event.watchedAtDetection || !event.slug || ['operational','test','collection_ready'].includes(event.type)) return false;
+  const rule = watchRule(event.slug,region);
+  if (rule.purchasedAt) return true;
+  if (event.allActivityRoute && notificationPreferences().allActivity) return false;
+  return !db.prepare('SELECT 1 FROM watchlist WHERE region=? AND slug=?').get(region,event.slug) || rulePaused(rule);
+}
+
 function reconcileAlertDelivery(region, identity, collection = false) {
   const key = collection ? 'collectionId' : 'slug';
   const rows = db.prepare(`SELECT * FROM notification_queue WHERE region=? AND status IN ('pending','failed') AND json_extract(payload_json,'$.${key}')=?`).all(region, identity);
@@ -421,15 +441,12 @@ function saveWatchRule(slug, input, region = currentRegion()) {
   db.prepare(`INSERT INTO watch_rules(region,slug,rule_json,updated_at) VALUES(?,?,?,?)
     ON CONFLICT(region,slug) DO UPDATE SET rule_json=excluded.rule_json,updated_at=excluded.updated_at`)
     .run(region, slug, JSON.stringify(next), isoNow());
-  if (next.purchasedAt && !previous.purchasedAt) {
-    db.prepare("UPDATE notification_queue SET status='cancelled',updated_at=? WHERE region=? AND status IN ('pending','failed') AND json_extract(payload_json,'$.slug')=?")
-      .run(isoNow(), region, slug);
-  }
+  if (rulePaused(next)) cancelWatchDeliveries(region, slug, Boolean(next.purchasedAt));
   if (next.purchasedAt !== previous.purchasedAt) {
     db.prepare('UPDATE watch_collection_members SET purchased_quantity=CASE WHEN ? THEN quantity ELSE 0 END,paid_total=CASE WHEN purchased_quantity=quantity AND ? THEN paid_total ELSE NULL END WHERE region=? AND slug=? AND collection_id IN (SELECT id FROM watch_collections WHERE region=? AND archived=0)').run(next.purchasedAt ? 1 : 0, next.purchasedAt ? 1 : 0, region, slug, region);
   }
   if (next.targetPrice !== previous.targetPrice || next.purchasedAt !== previous.purchasedAt) {
-    baselineCollections(region, db.prepare('SELECT collection_id FROM watch_collection_members WHERE region=? AND slug=?').all(region, slug).map((row) => row.collection_id));
+    reconcileWatchChanges(region, db.prepare('SELECT collection_id FROM watch_collection_members WHERE region=? AND slug=?').all(region, slug).map((row) => row.collection_id));
   }
   if (JSON.stringify(next.channels) !== JSON.stringify(previous.channels) || next.maxAlertAgeMinutes !== previous.maxAlertAgeMinutes) reconcileAlertDelivery(region, slug);
   return next;
@@ -501,10 +518,13 @@ function listBackups(directory = BACKUP_DIR) {
   try {
     const primary = path.resolve(directory) === path.resolve(BACKUP_DIR);
     const pattern = primary ? PRIMARY_BACKUP_FILE : SECONDARY_BACKUP_FILE;
-    const owned = primary ? null : secondaryBackupNames();
+    // Older primary directories may contain files from an unrelated mock or live database.
+    const owned = primary ? new Set(tableExists('backup_log')
+      ? db.prepare("SELECT filename FROM backup_log WHERE status='validated'").all().map(row => row.filename) : [])
+      : secondaryBackupNames();
     const ownerPrefix = primary ? '' : `gearbeacon-${secondaryBackupOwnerId()}-`;
     return fs.readdirSync(directory)
-      .filter((name) => pattern.test(name) && (primary || name.startsWith(ownerPrefix) || owned.has(name)))
+      .filter((name) => pattern.test(name) && (owned.has(name) || (!primary && name.startsWith(ownerPrefix))))
       .flatMap((name) => {
         const full = path.join(directory, name);
         try {
@@ -517,8 +537,7 @@ function listBackups(directory = BACKUP_DIR) {
 }
 
 function trimBackups() {
-  const databaseBackups = listBackups().filter((item) => item.name.endsWith('.sqlite3'));
-  for (const old of databaseBackups.slice(BACKUP_RETENTION)) {
+  for (const old of listBackups().slice(BACKUP_RETENTION)) {
     try { fs.unlinkSync(old.path); } catch {}
   }
 }
@@ -672,13 +691,13 @@ function createDatabaseBackup(reason = 'manual') {
     }
     fs.renameSync(temporary, destination);
     temporary = null;
-    trimBackups();
     const size = fs.statSync(destination).size;
     const primary = { filename, path: destination, size, createdAt: isoNow(), reason, validated: true };
     const secondary = secondaryOwnerError
       ? { configured:true, ok:false, error:'Could not save the secondary backup owner ID before snapshotting.' }
       : createSecondaryRecoveryCopy(primary, reason);
     if (tableExists('backup_log')) db.prepare('INSERT INTO backup_log(filename,reason,status,size,detail,created_at) VALUES(?,?,?,?,?,?)').run(filename, reason, 'validated', size, secondary ? JSON.stringify({ secondary }) : null, isoNow());
+    trimBackups();
     return { ...primary, secondary };
   } catch (err) {
     if (tableExists('backup_log')) db.prepare('INSERT INTO backup_log(filename,reason,status,size,detail,created_at) VALUES(?,?,?,?,?,?)').run(null, reason, 'failed', null, String(err?.message || err).slice(0, 1000), isoNow());
@@ -982,11 +1001,20 @@ function runMigrations() {
 
 function backfillEventColumns() {
   if (!tableExists('events') || !db.prepare("SELECT name FROM pragma_table_info('events') WHERE name='type'").get()) return;
-  const update = db.prepare('UPDATE events SET type=?,slug=?,name=?,alert_kind=? WHERE id=?');
-  for (const row of db.prepare("SELECT id,data_json FROM events WHERE type IS NULL OR slug IS NULL OR name IS NULL").all()) {
-    const event = safeJsonParse(row.data_json, {});
-    update.run(event.type || null, event.slug || null, event.name || null, event.alertKind || event.type || null, row.id);
-  }
+  // Some events legitimately have no slug or display name. Only repair
+  // missing values actually present in the snapshot, in one atomic write.
+  db.exec(`UPDATE events SET
+      type = COALESCE(type, NULLIF(json_extract(data_json,'$.type'),'')),
+      slug = COALESCE(slug, NULLIF(json_extract(data_json,'$.slug'),'')),
+      name = COALESCE(name, NULLIF(json_extract(data_json,'$.name'),'')),
+      alert_kind = COALESCE(alert_kind, NULLIF(json_extract(data_json,'$.alertKind'),''), type, NULLIF(json_extract(data_json,'$.type'),''))
+    WHERE (type IS NULL OR slug IS NULL OR name IS NULL OR alert_kind IS NULL)
+      AND CASE WHEN json_valid(data_json) THEN
+           (type IS NULL AND NULLIF(json_extract(data_json,'$.type'),'') IS NOT NULL)
+        OR (slug IS NULL AND NULLIF(json_extract(data_json,'$.slug'),'') IS NOT NULL)
+        OR (name IS NULL AND NULLIF(json_extract(data_json,'$.name'),'') IS NOT NULL)
+        OR (alert_kind IS NULL AND COALESCE(NULLIF(json_extract(data_json,'$.alertKind'),''),type,NULLIF(json_extract(data_json,'$.type'),'')) IS NOT NULL)
+      END`);
 }
 
 function writeAppLog(level, source, message, detail = null) {
@@ -1411,7 +1439,7 @@ function persistState(nextState, region = currentRegion(), { replaceEvents = fal
     if (replaceEvents) {
       db.prepare('DELETE FROM events WHERE region=?').run(region);
       const addEvent = db.prepare('INSERT INTO events(id,region,detected_at,data_json,type,slug,name,alert_kind) VALUES(?,?,?,?,?,?,?,?)');
-      for (const event of (nextState.events || []).slice(-100000)) {
+      for (const event of (nextState.events || [])) {
         addEvent.run(event.id, region, event.detectedAt || isoNow(), JSON.stringify(event), event.type || null, event.slug || null, event.name || null, event.alertKind || event.type || null);
       }
     }
@@ -1496,12 +1524,12 @@ const autoBuy = createAutoBuy({
         paid_total=CASE WHEN purchased_quantity=0 THEN ? WHEN paid_total IS NOT NULL THEN paid_total+? ELSE NULL END
         WHERE region=? AND slug=? AND collection_id=? AND quantity-purchased_quantity>=?`)
         .run(config.quantity,receipt.totalMinor/100,receipt.totalMinor/100,region,slug,config.collectionId,config.quantity);
-      baselineCollections(region,[config.collectionId]);
+      reconcileWatchChanges(region,[config.collectionId]);
     } else {
       const rule = { ...watchRule(slug,region), purchasedAt:isoNow() };
       db.prepare(`INSERT INTO watch_rules(region,slug,rule_json,updated_at) VALUES(?,?,?,?)
         ON CONFLICT(region,slug) DO UPDATE SET rule_json=excluded.rule_json,updated_at=excluded.updated_at`).run(region,slug,JSON.stringify(rule),isoNow());
-      db.prepare("UPDATE notification_queue SET status='cancelled',updated_at=? WHERE region=? AND status IN ('pending','failed') AND json_extract(payload_json,'$.slug')=?").run(isoNow(),region,slug);
+      cancelWatchDeliveries(region, slug, true);
     }
   },
   notify:(region,title,detail) => regionContext.run(region,()=>enqueueOperationalAlert('auto-buy',title,detail,region)),
@@ -1524,7 +1552,7 @@ const monitors = Object.fromEntries(ACTIVE_REGIONS.map((region) => [region, {
   catalogHealth: 'starting',
   partialErrors: [],
   pendingChanges: 0,
-  retryAfterAt: null,
+  retryAfterAt: getMeta('store_retry_after_' + region) || null,
   lastAlertAt: null,
 }]));
 const monitor = contextualProxy(monitors);
@@ -1609,7 +1637,8 @@ function storeHttpError(response, context) {
     const seconds = Number(retryAfter);
     const date = new Date(retryAfter);
     const delayMs = Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : Number.isNaN(date.valueOf()) ? 0 : Math.max(0, date.valueOf() - Date.now());
-    if (delayMs) error.retryAfterAt = new Date(Date.now() + Math.min(delayMs, 24 * 60 * 60 * 1000)).toISOString();
+    const deadline = new Date(Date.now() + delayMs);
+    if (delayMs && Number.isFinite(deadline.getTime())) error.retryAfterAt = deadline.toISOString();
   }
   error.statusCode = response.status;
   return error;
@@ -1665,22 +1694,11 @@ async function fetchCategory(buildId, category) {
     const props = payload.pageProps || {};
     if (props.__N_REDIRECT) {
       pagePath = redirectToPagePath(props.__N_REDIRECT, buildId);
-      if (!pagePath.includes('/category/')) return [];
+      if (!pagePath.includes('/category/')) throw new Error('Store category redirected outside the catalog.');
       continue;
     }
 
-    const found = new Map();
-    for (const subcat of props.subCategories || []) {
-      for (const product of subcat.products || []) {
-        if (product && product.slug) found.set(product.slug, { ...product, _category: category });
-      }
-    }
-    for (const product of props.products || []) {
-      if (product && product.slug && !found.has(product.slug)) {
-        found.set(product.slug, { ...product, _category: category });
-      }
-    }
-    return [...found.values()];
+    return monitoring.categoryProducts(props, category);
   }
   throw new Error(`${category}: too many redirects`);
 }
@@ -1864,7 +1882,9 @@ async function fetchCatalogWithBuild(buildId) {
     if (result.status === 'fulfilled') raw.push(...result.value);
     else {
       if (result.reason && result.reason.code === 'BUILD_OR_ROUTE_404') saw404 = true;
-      if (result.reason?.statusCode === 429 || result.reason?.retryAfterAt) retryableResponse = result.reason;
+      if (result.reason?.statusCode === 429 || result.reason?.retryAfterAt) {
+        if (!retryableResponse || (Date.parse(result.reason.retryAfterAt) || 0) > (Date.parse(retryableResponse.retryAfterAt) || 0)) retryableResponse = result.reason;
+      }
       errors.push(`${CATEGORIES[index]}: ${result.reason?.message || result.reason}`);
     }
   });
@@ -2541,46 +2561,14 @@ async function sendTestNotification(selectedChannel = null) {
   return { ok: outcomes.some((item) => item.ok), configuredChannels: configured, outcomes };
 }
 
-function zonedClock(date = new Date(), timeZone = NOTIFICATION_TIME_ZONE) {
-  const parts = new Intl.DateTimeFormat('en-CA', { timeZone, hour12:false, year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' })
-    .formatToParts(date).reduce((value, part) => ({ ...value, [part.type]: part.value }), {});
-  return { date:`${parts.year}-${parts.month}-${parts.day}`, time:`${parts.hour === '24' ? '00' : parts.hour}:${parts.minute}` };
-}
-
-function timeMinutes(value) {
-  const [hour, minute] = String(value).split(':').map(Number);
-  return hour * 60 + minute;
-}
-
-function quietAt(date) {
-  if (!QUIET_HOURS_ENABLED || QUIET_HOURS_START === QUIET_HOURS_END) return false;
-  const minute = timeMinutes(zonedClock(date).time);
-  const start = timeMinutes(QUIET_HOURS_START);
-  const end = timeMinutes(QUIET_HOURS_END);
-  return start < end ? minute >= start && minute < end : minute >= start || minute < end;
-}
-
-function findNextDeliveryTime(start, predicate, maxMinutes = 3 * 24 * 60) {
-  const rounded = new Date(Math.ceil(start.getTime() / 60000) * 60000);
-  for (let minute = 0; minute <= maxMinutes; minute += 1) {
-    const candidate = new Date(rounded.getTime() + minute * 60000);
-    if (predicate(candidate)) return candidate;
-  }
-  return start;
-}
-
 function deliveryPlan(event, rule = event.slug ? watchRule(event.slug, event.region || currentRegion()) : DEFAULT_WATCH_RULE) {
-  const now = new Date();
-  if (event.type === 'restock' && rule.immediateRestock) return { deliverAt:now.toISOString(), mode:'immediate-restock', timeZone:NOTIFICATION_TIME_ZONE };
-  if (DIGEST_ENABLED && !['test', 'operational'].includes(event.type)) {
-    const deliverAt = findNextDeliveryTime(new Date(now.getTime() + 60000), (candidate) => zonedClock(candidate).time === DIGEST_TIME && !quietAt(candidate));
-    return { deliverAt:deliverAt.toISOString(), mode:'digest', timeZone:NOTIFICATION_TIME_ZONE };
-  }
-  if (quietAt(now)) {
-    const deliverAt = findNextDeliveryTime(new Date(now.getTime() + 60000), (candidate) => !quietAt(candidate));
-    return { deliverAt:deliverAt.toISOString(), mode:'after-quiet-hours', timeZone:NOTIFICATION_TIME_ZONE };
-  }
-  return { deliverAt:new Date(now.getTime() + NOTIFICATION_GROUP_SECONDS * 1000).toISOString(), mode:NOTIFICATION_GROUP_SECONDS ? 'grouped' : 'immediate', timeZone:NOTIFICATION_TIME_ZONE };
+  return planDelivery(new Date(), {
+    timeZone:NOTIFICATION_TIME_ZONE,
+    digest:DIGEST_ENABLED && !['test','operational'].includes(event.type) ? DIGEST_TIME : null,
+    quietStart:QUIET_HOURS_ENABLED ? QUIET_HOURS_START : QUIET_HOURS_END,
+    quietEnd:QUIET_HOURS_END,
+    groupSeconds:NOTIFICATION_GROUP_SECONDS,
+  }, event.type === 'restock' && rule.immediateRestock);
 }
 
 function cooldownAllows(event, rule) {
@@ -2626,7 +2614,7 @@ function enqueueAlert(event, options = {}) {
   }
   const insert = db.prepare(`INSERT INTO notification_queue(event_id,region,channel,payload_json,attempts,max_attempts,next_attempt_at,status,last_error,created_at,updated_at)
     VALUES(?,?,?,?,0,?,?,'pending',NULL,?,?) ON CONFLICT(event_id,channel) DO NOTHING`);
-  for (const channel of channels) insert.run(event.id, event.region || currentRegion(), channel, JSON.stringify({ ...event, deliveryPolicy:policy }), NOTIFICATION_MAX_ATTEMPTS, plan.deliverAt, now, now);
+  for (const channel of channels) insert.run(event.id, event.region || currentRegion(), channel, JSON.stringify({ ...event, deliveryPolicy:policy, allActivityRoute:decision.reason === 'all-activity-enabled' }), NOTIFICATION_MAX_ATTEMPTS, plan.deliverAt, now, now);
   if (channels.length) {
     rememberPlan({ state:'queued', reason:'enabled', mode:plan.mode, deliverAt:plan.deliverAt, channels });
     markCooldown(event);
@@ -2788,6 +2776,7 @@ async function processNotificationQueue() {
       const rows = pendingRows.filter((row) => {
         if (db.prepare('SELECT status FROM notification_queue WHERE id=?').get(row.id)?.status !== 'pending') return false;
         const event = safeJsonParse(row.payload_json, {});
+        if (watchDeliveryInactive(event,row.region)) { cancelDeliveryJob(row,'Watch paused, purchased or removed.'); return false; }
         const policy = eventAlertDelivery(event);
         if (policy.channels !== null && !policy.channels.includes(row.channel)) { cancelDeliveryJob(row, 'Channel removed from this alert route.'); return false; }
         if (alertExpired(event, policy)) { cancelDeliveryJob(row, 'Alert expired before delivery.'); return false; }
@@ -2816,7 +2805,10 @@ async function processNotificationQueue() {
         const message = String(err?.message || err).slice(0, 1000);
         let terminalFailure = false;
         for (const row of rows) {
+          // A restore or watch edit may have cancelled this job during network I/O.
+          if (db.prepare('SELECT status FROM notification_queue WHERE id=?').get(row.id)?.status !== 'processing') continue;
           const pendingEvent = safeJsonParse(row.payload_json, {});
+          if (watchDeliveryInactive(pendingEvent,row.region)) { cancelDeliveryJob(row,'Watch paused, purchased or removed.'); continue; }
           if ((pendingEvent.type === 'collection_ready' && !collectionAlertActive(pendingEvent.collectionId,row.region)) || (pendingEvent.slug && !['test','operational','collection_ready'].includes(pendingEvent.type) && collectionAlertSuppressors(pendingEvent.slug, row.region).length)) {
             db.prepare("UPDATE notification_queue SET status='cancelled',updated_at=? WHERE id=?").run(isoNow(), row.id);
             continue;
@@ -3029,7 +3021,8 @@ function cancelCollectionAlerts(id, region = currentRegion()) {
   db.prepare("UPDATE notification_queue SET status='cancelled',updated_at=? WHERE region=? AND status IN ('pending','failed') AND json_extract(payload_json,'$.collectionId')=?").run(isoNow(), region, id);
 }
 
-function baselineCollections(region = currentRegion(), ids = null) {
+function reconcileWatchChanges(region = currentRegion(), ids = null) {
+  autoBuy.invalidateIneligible(region);
   for (const collection of watchCollections(region)) {
     if (ids && !ids.includes(collection.id)) continue;
     const result = collection.readiness;
@@ -3072,9 +3065,10 @@ function recordMonitorCheck(outcome, startedAt, detail = null) {
   db.prepare('DELETE FROM monitor_checks WHERE id NOT IN (SELECT id FROM monitor_checks ORDER BY id DESC LIMIT 2000)').run();
 }
 
-function applyCombinedWatchConditions(events, prefs) {
+function applyCombinedWatchConditions(events, prefs, returnedPrices) {
   if (prefs.allActivity || monitor.partialErrors.length) return;
   const stockEvents = events.filter((event) => ['restock','price_change'].includes(event.type));
+  const pendingPrices = new Set(db.prepare("SELECT slug FROM pending_transitions WHERE region=? AND kind='price'").all(currentRegion()).map(row => row.slug));
   for (const slug of state.watchlist) {
     const rule = watchRule(slug);
     if (!rule.availableUnderTarget) continue;
@@ -3083,11 +3077,26 @@ function applyCombinedWatchConditions(events, prefs) {
     const variants = !product.variantId ? Object.values(state.products).filter((item) => item.parentSlug === slug) : [];
     const qualifies = (item) => item && !item.unlisted && item.inStock === true && priceValue(item.price) !== null && priceValue(item.price) <= rule.targetPrice;
     const candidates = stockEvents.filter((event) => variants.length ? event.parentSlug === slug && event.slug !== slug : event.slug === slug);
-    const candidate = candidates.find(qualifies);
-    const matched = Boolean(db.prepare('SELECT matched FROM watch_condition_state WHERE region=? AND slug=?').get(currentRegion(), slug)?.matched);
+    let candidate = candidates.find(qualifies);
+    const prior = db.prepare('SELECT matched FROM watch_condition_state WHERE region=? AND slug=?').get(currentRegion(), slug);
+    const matched = Boolean(prior?.matched);
+    // The price on a fast restock can be above target for only one poll.
+    // Returning to the retained price produces no ordinary price-change event.
+    const items = variants.length ? variants : [product];
+    const returned = items.find(item => returnedPrices.has(item.slug) && qualifies(item));
+    if (!candidate && prior?.matched === 0 && returned && !rulePaused(rule)) {
+      const { restock, evidence } = returnedPrices.get(returned.slug);
+      if (priceValue(restock.price) > rule.targetPrice) {
+        candidate = createEvent('price_change', { ...restock, lastChangedAt:restock.detectedAt }, returned, true, evidence);
+        if (!variants.length) events.push(candidate);
+      }
+    }
     // Rearm only from confirmed values. A fast restock may use the observed
     // price before its separate price-change confirmation arrives.
-    const qualifyingNow = Boolean(candidate) || (variants.length ? variants.some(qualifies) : qualifies(product));
+    // Never enter a condition by combining a new restock with an old price.
+    // A pending price also cannot rearm an already matched condition.
+    const qualifyingNow = Boolean(candidate) || items.some(item =>
+      item.inStock && !item.unlisted && (pendingPrices.has(item.slug) ? matched : qualifies(item)));
     for (const event of stockEvents.filter((item) => item.slug === slug)) {
       event.conditionSuppressed = true;
       event.conditionSuppressionReason = matched ? 'condition-already-matched' : 'condition-not-met';
@@ -3113,19 +3122,23 @@ function applyCombinedWatchConditions(events, prefs) {
 
 async function checkStore(reason = 'timer') {
   if (monitor.checking) return { skipped: true, reason: 'already checking' };
+  if (Date.parse(monitor.retryAfterAt) > Date.now()) {
+    return { ok:false, skipped:true, retryAfterAt:monitor.retryAfterAt, error:'Store rate limit active. Wait until ' + monitor.retryAfterAt + ' before checking again.' };
+  }
   const startedAt = Date.now();
   let observationSnapshot = null;
   let observationOpen = false;
   monitor.checking = true;
   monitor.lastCheckAt = isoNow();
-  monitor.lastError = null;
   monitor.partialErrors = [];
   monitor.retryAfterAt = null;
   monitor.cycle += 1;
   console.log(`[monitor] ${monitor.lastCheckAt} check #${monitor.cycle} (${reason})`);
 
   try {
+    const baseline = states[currentRegion()];
     const catalog = await fetchCatalog();
+    if (baseline !== states[currentRegion()]) return { skipped:true, reason:'region restored during check' };
     const catalogCount = catalog.filter((product) => !product.variantId).length;
     const knownCount = Object.values(state.products).filter((product) => !product.unlisted && !product.variantId).length;
     if (!MOCK_MODE && knownCount >= 20 && catalogCount < Math.max(10, Math.floor(knownCount * MIN_CATALOG_RATIO))) {
@@ -3146,6 +3159,8 @@ async function checkStore(reason = 'timer') {
     const watch = new Set(state.watchlist);
     const hadBaseline = knownCount > 0;
     const detectedEvents = [];
+    const returnedPrices = new Map();
+    const pendingPriceSlugs = new Set(db.prepare("SELECT slug FROM pending_transitions WHERE region=? AND kind='price'").all(currentRegion()).map(row => row.slug));
     const queueEvent = (event) => { detectedEvents.push(event); };
 
     // Partial catalogs never advance evidence or replace confirmed values.
@@ -3248,7 +3263,15 @@ async function checkStore(reason = 'timer') {
             queueEvent(createEvent('price_change', previous, effective, watchedAtDetection, pending.evidence));
           }
         } else {
-          clearPendingTransition(product.slug, 'price');
+          const restock = pendingPriceSlugs.has(product.slug) && product.inStock && previous.inStock && product.price
+            && (watchRule(product.slug).availableUnderTarget || (product.parentSlug && watchRule(product.parentSlug).availableUnderTarget))
+            && state.events.findLast(event => event.slug === product.slug && ['restock','price_change','sold_out'].includes(event.type));
+          if (restock?.type === 'restock' && restock.price !== product.price) {
+            const pending = observePendingTransition(product.slug, 'price', { price:product.price });
+            if (pending.confirmed) returnedPrices.set(product.slug, { restock, evidence:pending.evidence });
+          } else {
+            clearPendingTransition(product.slug, 'price');
+          }
           if (!previous.price && product.price) effective.price = product.price;
         }
       }
@@ -3277,17 +3300,23 @@ async function checkStore(reason = 'timer') {
     state.products = { ...state.products, ...incoming };
     if (monitor.partialErrors.length) coverageSessions.delete(currentRegion());
     else recordInventoryCoverage();
-    applyCombinedWatchConditions(detectedEvents, prefs);
+    applyCombinedWatchConditions(detectedEvents, prefs, returnedPrices);
     for (const event of detectedEvents) {
       const decision = notificationDecision(event, prefs);
       if (!decision.allowed) event.serverAlert = { recordedAt:event.detectedAt, state:'muted', reason:decision.reason };
       recordEvent(event);
       if (decision.allowed) notifications.push(event);
     }
-    monitor.productCount = catalogCount;
-    monitor.lastSuccessAt = isoNow();
-    monitor.consecutiveFailures = 0;
-    monitor.catalogHealth = monitor.partialErrors.length ? 'degraded' : 'healthy';
+    const partial = monitor.partialErrors.length > 0;
+    if (partial) {
+      monitor.consecutiveFailures++;
+    } else {
+      monitor.productCount = catalogCount;
+      monitor.lastSuccessAt = isoNow();
+      monitor.consecutiveFailures = 0;
+    }
+    monitor.lastError = null;
+    monitor.catalogHealth = partial ? 'degraded' : 'healthy';
     monitor.pendingChanges = Number(db.prepare('SELECT COUNT(*) AS count FROM pending_transitions WHERE region=?').get(currentRegion())?.count || 0);
     pruneProductObservations();
     pruneEvents();
@@ -3301,12 +3330,13 @@ async function checkStore(reason = 'timer') {
       const free = stat ? Number(stat.bavail) * Number(stat.bsize) : null;
       if (free !== null && free < 1024 * 1024 * 1024) enqueueOperationalAlert('disk', 'Storage space is low', `Only ${Math.max(0, Math.round(free / 1024 / 1024))} MB remains in the GearBeacon data filesystem.`);
     } catch {}
-    writeAppLog('info', 'monitor', `Store check succeeded for ${currentRegion()}.`, { reason, products: monitor.productCount, notificationEvents: notifications.length, catalogHealth: monitor.catalogHealth, pendingChanges:monitor.pendingChanges });
+    if (partial && monitor.consecutiveFailures === 3) enqueueOperationalAlert('monitor', 'Store monitoring is degraded', `${REGIONS[region].label} has not returned a complete catalog for three checks.`);
+    writeAppLog(partial ? 'warn' : 'info', 'monitor', partial ? 'Store returned an incomplete catalog.' : `Store check succeeded for ${currentRegion()}.`, { reason, products: monitor.productCount, notificationEvents: notifications.length, catalogHealth: monitor.catalogHealth, pendingChanges:monitor.pendingChanges });
     if (monitor.partialErrors.length) preserveRecoveryWindow(currentRegion(), startedAt);
-    recordMonitorCheck('success', startedAt, monitor.partialErrors.length ? 'Catalog was usable but one or more categories failed.' : null);
+    recordMonitorCheck(partial ? 'partial' : 'success', startedAt, partial ? 'Incomplete catalog. Confirmed values preserved.' : null);
     db.exec('RELEASE monitor_observation');
     observationOpen = false;
-    console.log(`[monitor] success: ${monitor.productCount} products, ${notifications.length} notification event(s)`);
+    console.log(`[monitor] ${partial ? 'partial' : 'success'}: ${monitor.productCount} products, ${notifications.length} notification event(s)`);
     if (!monitor.partialErrors.length) {
       try { recoverFailedDeliveriesAfterOutage(currentRegion()); }
       catch (err) { writeAppLog('error', 'notifications', 'Delivery recovery after Store check failed.', { error:String(err?.message || err) }); }
@@ -3326,6 +3356,7 @@ async function checkStore(reason = 'timer') {
     monitor.consecutiveFailures += 1;
     monitor.lastError = err?.message || String(err);
     monitor.retryAfterAt = err?.retryAfterAt || null;
+    if (monitor.retryAfterAt) setMeta('store_retry_after_' + currentRegion(), monitor.retryAfterAt);
     const lastSuccessAge = monitor.lastSuccessAt ? (Date.now() - new Date(monitor.lastSuccessAt).getTime()) / 1000 : Infinity;
     monitor.catalogHealth = lastSuccessAge > staleAfterSeconds() ? 'stale' : 'error';
     console.error('[monitor] failed:', monitor.lastError);
@@ -3341,7 +3372,7 @@ async function checkStore(reason = 'timer') {
 
 const monitorTimers = new Map();
 function monitorDelaySeconds() {
-  let delay = monitor.consecutiveFailures ? Math.min(15 * 60, POLL_SECONDS * (2 ** Math.min(monitor.consecutiveFailures, 4))) : POLL_SECONDS;
+  let delay = monitor.consecutiveFailures ? Math.min(Math.max(POLL_SECONDS, 15 * 60), POLL_SECONDS * (2 ** Math.min(monitor.consecutiveFailures, 4))) : POLL_SECONDS;
   if (monitor.retryAfterAt) delay = Math.max(delay, Math.ceil((new Date(monitor.retryAfterAt).getTime() - Date.now()) / 1000));
   // Never jitter earlier than an upstream Retry-After deadline.
   const jitter = monitor.retryAfterAt ? 1 + Math.random() * 0.1 : 0.95 + Math.random() * 0.1;
@@ -3352,13 +3383,19 @@ function scheduleMonitor() {
   const region = currentRegion();
   if (monitorTimers.has(region)) clearTimeout(monitorTimers.get(region));
   const delaySeconds = monitorDelaySeconds();
-  monitor.nextCheckAt = new Date(Date.now() + delaySeconds * 1000).toISOString();
-  const timer = setTimeout(() => regionContext.run(region, async () => {
-    await checkStore('timer');
-    scheduleMonitor();
-  }), delaySeconds * 1000);
-  monitorTimers.set(region, timer);
-  timer.unref();
+  const due = Math.min(8640000000000000, Date.now() + delaySeconds * 1000);
+  monitor.nextCheckAt = new Date(due).toISOString();
+  // A long Retry-After can exceed Node's maximum timer delay.
+  function arm() {
+    const timer = setTimeout(() => regionContext.run(region, async () => {
+      if (Date.now() < due) return arm();
+      await checkStore('timer');
+      scheduleMonitor();
+    }), Math.max(1, Math.min(2147483647, due - Date.now())));
+    monitorTimers.set(region, timer);
+    timer.unref();
+  }
+  arm();
 }
 
 function productFreshness(product, region = currentRegion()) {
@@ -3485,7 +3522,7 @@ function saveCollectionMembers(id, slugs, additive = false) {
   for (const slug of existing) if (!next.includes(slug)) db.prepare('DELETE FROM watch_collection_members WHERE region=? AND collection_id=? AND slug=?').run(region,id,slug);
   for (const slug of next) if (!existing.includes(slug)) insertCollectionMember(region,id,slug);
   cancelSuppressedItemAlerts(region);
-  baselineCollections(region, [id]);
+  reconcileWatchChanges(region, [id]);
 }
 
 function setWatchCollections(slug, ids, region = currentRegion()) {
@@ -3500,9 +3537,9 @@ function setWatchCollections(slug, ids, region = currentRegion()) {
     for (const id of existingIds) if (!unique.includes(id)) db.prepare('DELETE FROM watch_collection_members WHERE region=? AND collection_id=? AND slug=?').run(region,id,slug);
     for (const id of unique) if (!existingIds.includes(id)) insertCollectionMember(region,id,slug);
     cancelSuppressedItemAlerts(region);
+    reconcileWatchChanges(region, affected);
     db.exec('RELEASE set_watch_collections');
   } catch (err) { db.exec('ROLLBACK TO set_watch_collections'); db.exec('RELEASE set_watch_collections'); throw err; }
-  baselineCollections(region, affected);
 }
 
 const WATCH_IMPORT_FIELD_ORDER = ['url', 'producturl', 'storeurl', 'slug', 'sku', 'product', 'model', 'modelnumber', 'identifier', 'name'];
@@ -3717,10 +3754,32 @@ function backupSummary() {
 }
 
 let backupTimer = null;
-function scheduleBackups() {
+const BACKUP_SCHEDULE_KEY = 'scheduled_backup_due';
+function scheduleBackups(completed = false) {
   if (backupTimer) clearTimeout(backupTimer);
-  if (!BACKUP_INTERVAL_HOURS) return;
-  backupTimer = setTimeout(() => {
+  const interval = BACKUP_INTERVAL_HOURS * 3600000;
+  const saved = safeJsonParse(getMeta(BACKUP_SCHEDULE_KEY), null);
+  if (!interval) {
+    if (saved) {
+      try { setMeta(BACKUP_SCHEDULE_KEY, ''); }
+      catch { console.error('[backups] Could not clear the next backup time.'); }
+    }
+    return;
+  }
+  // Persist the deadline so edits and restarts do not indefinitely postpone it.
+  const now = Date.now();
+  const due = !completed && saved?.interval === interval && Number.isFinite(saved.due)
+    ? Math.min(saved.due, now + interval) : now + interval;
+  if (saved?.due !== due || saved.interval !== interval) {
+    try { setMeta(BACKUP_SCHEDULE_KEY, JSON.stringify({ interval, due })); }
+    catch { console.error('[backups] Could not persist the next backup time.'); }
+  }
+  const arm = () => {
+    backupTimer = setTimeout(run, Math.min(2147483647, Math.max(1, due - Date.now())));
+    backupTimer.unref();
+  };
+  function run() {
+    if (Date.now() < due) return arm();
     try {
       for (const region of ACTIVE_REGIONS) flushState(region);
       const backup = createDatabaseBackup('scheduled');
@@ -3734,10 +3793,11 @@ function scheduleBackups() {
       writeAppLog('error', 'backups', 'Scheduled backup failed.', { error: err?.message || String(err) });
       enqueueOperationalAlert('backup', 'Scheduled backup failed', String(err?.message || err));
     } finally {
-      scheduleBackups();
+      // Even a failed attempt waits for the next interval.
+      scheduleBackups(true);
     }
-  }, BACKUP_INTERVAL_HOURS * 60 * 60 * 1000);
-  backupTimer.unref();
+  }
+  arm();
 }
 
 function dataInfo() {
@@ -3798,7 +3858,7 @@ function operationsSummary() {
   const storage = dataInfo();
   const warnings = securityWarnings();
   const queue = notificationQueueSummary();
-  const unhealthyRegions = ACTIVE_REGIONS.filter((region) => !monitors[region].lastSuccessAt || monitors[region].lastError || monitors[region].catalogHealth === 'stale');
+  const unhealthyRegions = ACTIVE_REGIONS.filter(region => !monitoring.health(monitors[region], staleAfterSeconds()).ok);
   const pending = pendingTransitions(null, 100);
   const latestSecondaryAttempt = backupRows.map((row) => safeJsonParse(row.detail, null)?.secondary).find((item) => item?.configured);
   const secondaryUnavailable = storage.backup.secondary.configured && storage.backup.latest && !storage.backup.secondary.latest;
@@ -3821,7 +3881,7 @@ function operationsSummary() {
       platform: `${process.platform}/${process.arch}`,
       standalone: runningAsSea,
     },
-    regions: ACTIVE_REGIONS.map((region) => ({ region, label: REGIONS[region].label, ...monitors[region], watchCount: states[region].watchlist.length, storedProductCount: Object.keys(states[region].products).length })),
+    regions: ACTIVE_REGIONS.map((region) => ({ region, label: REGIONS[region].label, ...monitors[region], health:monitoring.health(monitors[region], staleAfterSeconds()), watchCount: states[region].watchlist.length, storedProductCount: Object.keys(states[region].products).length })),
     summary: { state:overall, label:overall === 'action' ? 'Action required' : overall === 'degraded' ? 'Degraded' : 'Healthy', issues },
     notifications: { queue, recent: notificationRows },
     backups: { ...backupSummary(), history: backupRows, integrity: storage.integrity },
@@ -4107,7 +4167,7 @@ async function runDiagnostics({ network = true } = {}) {
   checks.push(diagnosticItem('delivery', 'Notification queue', queue.failed ? 'fail' : 'pass', queue.failed ? `${queue.failed} delivery job${queue.failed === 1 ? '' : 's'} exhausted the retry limit.` : `${queue.pending + queue.processing} jobs pending; no terminal failures.`, 'notifications'));
   for (const region of ACTIVE_REGIONS) {
     const current = monitors[region];
-    let status = current.lastSuccessAt && !current.lastError ? 'pass' : 'warn';
+    let status = monitoring.health(current, staleAfterSeconds()).ok ? 'pass' : 'warn';
     let detail = current.lastSuccessAt ? `Last successful catalog check: ${current.lastSuccessAt}.` : 'This region has not completed a successful catalog check.';
     if (network && !MOCK_MODE) {
       try {
@@ -4117,6 +4177,10 @@ async function runDiagnostics({ network = true } = {}) {
         status = 'pass'; detail = 'DNS, TLS, and the UniFi Store endpoint responded successfully.';
       } catch (err) { status = 'fail'; detail = String(err?.message || err); }
     } else if (MOCK_MODE) { status = 'pass'; detail = 'Mock catalog endpoint is available.'; }
+    if (status !== 'fail' && !monitoring.health(current, staleAfterSeconds()).ok) {
+      status = 'warn';
+      detail = 'Waiting for a complete, recent catalog. ' + detail;
+    }
     checks.push(diagnosticItem(`store-${region}`, `${REGIONS[region].label} store`, status, detail));
   }
   for (const warning of securityWarnings()) checks.push(diagnosticItem(`security-${warning.code}`, 'Access configuration', warning.severity === 'high' ? 'fail' : 'warn', warning.message, warning.settingsTab));
@@ -4177,6 +4241,7 @@ function supportBundle() {
 function updatePreparation() {
   for (const region of ACTIVE_REGIONS) flushState(region);
   const backup = createDatabaseBackup(`pre-update-${APP_VERSION}`);
+  const docker = Boolean(process.env.GEARBEACON_IMAGE || BUILD_INFO.image);
   const commands = {
     win32: `.\\update-windows.ps1 -Version <new-version> -BackupConfirmed${PORT === 8787 ? '' : ` -Port ${PORT}`}`,
     darwin: `./update-mac-linux.sh <new-version> --backup-confirmed${PORT === 8787 ? '' : ` --port ${PORT}`}`,
@@ -4187,9 +4252,11 @@ function updatePreparation() {
   return {
     ok: true,
     backup,
-    command: commands[process.platform] || null,
+    command: docker ? commands.docker : commands[process.platform] || null,
     dockerCommand: commands.docker,
-    warning: 'GearBeacon will never install an update silently. Review the release notes, stop the service, and run the matching helper yourself.',
+    warning: docker
+      ? 'Review the release notes. Run the Docker helper from the Compose project directory on the host.'
+      : 'GearBeacon will never install an update silently. Review the release notes, stop the service, and run the matching helper yourself.',
     rollback: 'Stop GearBeacon, restore a validated pre-update SQLite file compatible with the previous version and its matching secrets.key, then reinstall that version and verify startup. Never start an older application against a migrated database.',
   };
 }
@@ -4279,18 +4346,24 @@ function normalizeImportedSnapshot(snapshot) {
   const isLegacy = !snapshot.format && (Array.isArray(snapshot.watchlist) || snapshot.products || Array.isArray(snapshot.events));
   if (!isBackup && !isLegacy) throw new Error('This file is not a GearBeacon backup or legacy GearBeacon state file.');
   if (isBackup && Number(snapshot.formatVersion || 0) > 10) throw new Error(`This backup format (${snapshot.formatVersion}) is newer than GearBeacon ${APP_VERSION} supports.`);
+  validateBackupShape(snapshot, Object.keys(REGIONS));
+  if (snapshot.settings?.app_config !== undefined) {
+    const config = safeJsonParse(snapshot.settings.app_config, null);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid application settings in backup.');
+    normalizeAppConfig(config, DEFAULT_APP_CONFIG);
+  }
   autoBuy.validateImport(snapshot.autoBuy);
   const normalizeRegion = (value) => ({
     watchlist: Array.isArray(value?.watchlist) ? value.watchlist.map(String).filter(Boolean) : [],
     watchCreatedAt: value?.watchCreatedAt && typeof value.watchCreatedAt === 'object' && !Array.isArray(value.watchCreatedAt) ? value.watchCreatedAt : {},
     products: value?.products && typeof value.products === 'object' && !Array.isArray(value.products) ? value.products : {},
-    events: Array.isArray(value?.events) ? value.events.filter((event) => event && event.id).slice(-100000) : [],
+    events: Array.isArray(value?.events) ? value.events : [],
     watchRules: value?.watchRules && typeof value.watchRules === 'object' && !Array.isArray(value.watchRules) ? value.watchRules : {},
     collections:Array.isArray(value?.collections) ? value.collections : [],
     conditionState:Array.isArray(value?.conditionState) ? value.conditionState : [],
     monitoringCoverage:value?.monitoringCoverage ?? [],
     inventoryHistory:value?.inventoryHistory ?? [],
-    productHistory: Array.isArray(value?.productHistory) ? value.productHistory.filter((item) => item?.slug && item?.observedAt).slice(-100000) : [],
+    productHistory: Array.isArray(value?.productHistory) ? value.productHistory : [],
   });
   const regions = {};
   if (snapshot.regions && typeof snapshot.regions === 'object' && !Array.isArray(snapshot.regions)) {
@@ -4406,6 +4479,10 @@ function importSnapshot(snapshot) {
   try {
   for (const [region, regionState] of Object.entries(normalized.regions)) {
     if (!ACTIVE_REGIONS.includes(region)) continue;
+    db.prepare('DELETE FROM pending_transitions WHERE region=?').run(region);
+    db.prepare('DELETE FROM notification_cooldowns WHERE region=? AND slug NOT LIKE ?').run(region, 'operational:%');
+    db.prepare(`UPDATE notification_queue SET status='cancelled',last_error='Region restored from backup.',updated_at=?
+      WHERE region=? AND status IN ('pending','failed','processing') AND json_extract(payload_json,'$.type') NOT IN ('operational','test')`).run(isoNow(), region);
     persistState(regionState, region, { replaceEvents:true });
     const restoreWatchCreatedAt = db.prepare('UPDATE watchlist SET created_at=? WHERE region=? AND slug=?');
     for (const [slug, createdAt] of Object.entries(regionState.watchCreatedAt || {})) {
@@ -4438,10 +4515,8 @@ function importSnapshot(snapshot) {
       const addInventory = db.prepare('INSERT INTO inventory_history(region,slug,started_at,ended_at,status,in_stock,price_text,price_value,currency) VALUES(?,?,?,?,?,?,?,?,?)');
       for (const row of regionState.monitoringCoverage) addCoverage.run(region, row.startedAt, row.endedAt, row.checks);
       for (const row of regionState.inventoryHistory) addInventory.run(region, row.slug, row.startedAt, row.endedAt, row.status, row.inStock ? 1 : 0, row.price, row.priceValue, row.currency);
-      cancelSuppressedItemAlerts(region);
-      db.prepare("UPDATE notification_queue SET status='cancelled',updated_at=? WHERE region=? AND status IN ('pending','failed') AND json_extract(payload_json,'$.type')='collection_ready'").run(isoNow(), region);
     watchCount += states[region].watchlist.length;
-    eventCount += states[region].events.length;
+    eventCount += Number(db.prepare('SELECT COUNT(*) AS count FROM events WHERE region=?').get(region).count);
   }
   if (tableExists('settings')) {
     const importedKeys = new Set(Object.keys(normalized.settings));
@@ -4468,10 +4543,15 @@ function importSnapshot(snapshot) {
   }
   for (const region of importedRegions) {
     coverageSessions.delete(region);
+    Object.assign(monitors[region], { pendingChanges:0, catalogHealth:'starting', lastSuccessAt:null, partialErrors:[], consecutiveFailures:0, lastError:null });
     monitors[region].productCount = Object.values(states[region].products).filter((product) => !product.variantId).length;
   }
-  if (importedConfig) { applyAppConfig(importedConfig, importedSecrets); scheduleBackups(); }
-  return { ok: true, watchCount, eventCount, importedRegions, safetyBackup: safety };
+  if (importedConfig) {
+    applyAppConfig(importedConfig, importedSecrets);
+    scheduleBackups();
+    for (const region of ACTIVE_REGIONS) regionContext.run(region, scheduleMonitor);
+  }
+  return { ok:true, watchCount, eventCount, importedRegions, safetyBackup:safety, configuration:appConfigurationForApi(), preferences:notificationPreferences() };
 }
 
 function previewSnapshot(snapshot) {
@@ -4944,7 +5024,6 @@ function outboundConnections() {
 }
 
 function apiStatus() {
-  const stale = !monitor.lastSuccessAt || (Date.now() - new Date(monitor.lastSuccessAt).getTime()) / 1000 > staleAfterSeconds();
   return {
     name: 'GearBeacon',
     version: APP_VERSION,
@@ -4968,9 +5047,7 @@ function apiStatus() {
     },
     privacy: { telemetry: false, publicCloudRequired: false, outboundConnections: outboundConnections() },
     health: {
-      ok: Boolean(monitor.lastSuccessAt) && !stale && !monitor.lastError,
-      stale,
-      staleAfterSeconds: staleAfterSeconds(),
+      ...monitoring.health(monitor, staleAfterSeconds()),
       minCatalogRatio: MIN_CATALOG_RATIO,
     },
     ...monitor,
@@ -5496,8 +5573,12 @@ function removeWatches(slugs, region = currentRegion()) {
   try {
     const affected = watchCollections(region).filter((collection) => collection.slugs.some((slug) => removing.has(slug))).map((collection) => collection.id);
     const removeWatch = db.prepare('DELETE FROM watchlist WHERE region=? AND slug=?');
-    for (const slug of removing) removeWatch.run(region, slug);
-    baselineCollections(region, affected);
+    for (const slug of removing) {
+      removeWatch.run(region, slug);
+      cancelWatchDeliveries(region, slug);
+      db.prepare('DELETE FROM watch_condition_state WHERE region=? AND slug=?').run(region,slug);
+    }
+    reconcileWatchChanges(region, affected);
     db.exec('COMMIT');
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
@@ -5529,7 +5610,7 @@ async function handleRegionApi(req, res, url) {
 
   if (req.method === 'GET' && url.pathname === '/api/health') {
     const status = apiStatus();
-    return sendJson(res, status.health.ok || MOCK_MODE ? 200 : 503, { ok: status.health.ok || MOCK_MODE, health: status.health, monitor: { lastSuccessAt: status.lastSuccessAt, lastError: status.lastError, consecutiveFailures: status.consecutiveFailures, catalogHealth: status.catalogHealth } });
+    return sendJson(res, status.health.ok ? 200 : 503, { ok: status.health.ok, health: status.health, monitor: { lastSuccessAt: status.lastSuccessAt, lastError: status.lastError, consecutiveFailures: status.consecutiveFailures, catalogHealth: status.catalogHealth } });
   }
 
   if (req.method === 'GET' && url.pathname === '/api/data/info') {
@@ -5674,7 +5755,7 @@ async function handleRegionApi(req, res, url) {
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare('INSERT INTO watch_collection_members(region,collection_id,slug,quantity,purchased_quantity,paid_total) VALUES(?,?,?,?,?,?)').run(region,id,slug,item.quantity,item.purchasedQuantity,item.paidTotal);
-        baselineCollections(region,[id]); cancelSuppressedItemAlerts(region); db.exec('COMMIT');
+        reconcileWatchChanges(region,[id]); cancelSuppressedItemAlerts(region); db.exec('COMMIT');
       } catch (err) { db.exec('ROLLBACK'); throw err; }
       return sendJson(res,200,{ok:true,...watchWorkspace(),product:productForApi(state.products[slug])});
     }
@@ -5683,7 +5764,7 @@ async function handleRegionApi(req, res, url) {
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare('DELETE FROM watch_collection_members WHERE region=? AND collection_id=? AND slug=?').run(region,id,slug);
-        baselineCollections(region,[id]); db.exec('COMMIT');
+        reconcileWatchChanges(region,[id]); db.exec('COMMIT');
       } catch (err) { db.exec('ROLLBACK'); throw err; }
     } else {
       const body = await readJsonBody(req); let item, rule;
@@ -5695,7 +5776,7 @@ async function handleRegionApi(req, res, url) {
       try {
         db.prepare('UPDATE watch_collection_members SET quantity=?,purchased_quantity=?,paid_total=? WHERE region=? AND collection_id=? AND slug=?').run(item.quantity,item.purchasedQuantity,item.paidTotal,region,id,slug);
         if (rule) saveWatchRule(slug,rule,region);
-        if (item.quantity !== previous.quantity || item.purchasedQuantity !== previous.purchasedQuantity) baselineCollections(region,[id]);
+        if (item.quantity !== previous.quantity || item.purchasedQuantity !== previous.purchasedQuantity) reconcileWatchChanges(region,[id]);
         db.exec('COMMIT');
       } catch (err) { db.exec('ROLLBACK'); throw err; }
     }
@@ -5705,8 +5786,13 @@ async function handleRegionApi(req, res, url) {
     const id = decodeURIComponent(url.pathname.slice('/api/collections/'.length));
     if (!db.prepare('SELECT id FROM watch_collections WHERE region=? AND id=?').get(currentRegion(), id)) return sendJson(res, 404, { error:'Collection not found in this region.' });
     if (req.method === 'DELETE') {
-      cancelCollectionAlerts(id);
-      db.prepare('DELETE FROM watch_collections WHERE region=? AND id=?').run(currentRegion(), id);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        cancelCollectionAlerts(id);
+        db.prepare('DELETE FROM watch_collections WHERE region=? AND id=?').run(currentRegion(), id);
+        autoBuy.invalidateIneligible(currentRegion());
+        db.exec('COMMIT');
+      } catch (err) { db.exec('ROLLBACK'); throw err; }
     }
     else {
       const body = await readJsonBody(req);
@@ -5730,15 +5816,15 @@ async function handleRegionApi(req, res, url) {
         db.prepare('UPDATE watch_collections SET name=?,budget=?,alerts_only=?,budget_required=? WHERE region=? AND id=?').run(name,budget,body?.alertsOnly === undefined ? existing.alerts_only : body.alertsOnly ? 1 : 0,body?.budgetRequired === undefined ? existing.budget_required : body.budgetRequired ? 1 : 0,currentRegion(),id);
         db.prepare('UPDATE watch_collections SET delivery_json=? WHERE region=? AND id=?').run(JSON.stringify(delivery), currentRegion(), id);
         reconcileAlertDelivery(currentRegion(), id, true);
-        if (budget !== existing.budget || (body?.budgetRequired !== undefined && body.budgetRequired !== Boolean(existing.budget_required))) baselineCollections(currentRegion(),[id]);
+        if (budget !== existing.budget || (body?.budgetRequired !== undefined && body.budgetRequired !== Boolean(existing.budget_required))) reconcileWatchChanges(currentRegion(),[id]);
         if (slugs !== undefined) saveCollectionMembers(id, slugs, body.addSlugs !== undefined);
         if (body?.notifyReady !== undefined && body.notifyReady !== Boolean(existing.notify_ready)) {
           db.prepare('UPDATE watch_collections SET notify_ready=? WHERE region=? AND id=?').run(body.notifyReady ? 1 : 0, currentRegion(), id);
-          baselineCollections(currentRegion(), [id]);
+          reconcileWatchChanges(currentRegion(), [id]);
         }
         if (body?.archived !== undefined && body.archived !== Boolean(existing.archived)) {
           db.prepare('UPDATE watch_collections SET archived=? WHERE region=? AND id=?').run(body.archived ? 1 : 0,currentRegion(),id);
-          baselineCollections(currentRegion(),[id]);
+          reconcileWatchChanges(currentRegion(),[id]);
         }
         cancelSuppressedItemAlerts();
         db.exec('COMMIT');
@@ -5855,7 +5941,7 @@ async function handleRegionApi(req, res, url) {
       if (name) db.prepare('INSERT INTO watch_collections(region,id,name,created_at) VALUES(?,?,?,?)').run(region,id,name,isoNow());
       if (id && !alreadyMember) {
         db.prepare('INSERT INTO watch_collection_members(region,collection_id,slug,quantity) VALUES(?,?,?,?)').run(region,id,slug,quantity);
-        baselineCollections(region,[id]); cancelSuppressedItemAlerts(region);
+        reconcileWatchChanges(region,[id]); cancelSuppressedItemAlerts(region);
       }
       db.exec('COMMIT');
     } catch (err) { db.exec('ROLLBACK'); throw err; }
@@ -5974,7 +6060,11 @@ async function handleRegionApi(req, res, url) {
 
   if (req.method === 'POST' && url.pathname === '/api/check') {
     const result = await checkStore('manual');
-    scheduleMonitor();
+    if (!result.skipped) scheduleMonitor();
+    if (result.retryAfterAt) {
+      res.setHeader('Retry-After', Math.max(1, Math.ceil((Date.parse(result.retryAfterAt) - Date.now()) / 1000)));
+      return sendJson(res, 429, result);
+    }
     return sendJson(res, result.ok === false ? 502 : 200, result);
   }
 
@@ -6060,10 +6150,7 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(requestTarget, `http://${requestHost}`);
     if (url.pathname === '/healthz') return sendJson(res, 200, { ok: true, name: 'GearBeacon', version: APP_VERSION, packageVersion: RUNNING_BUILD.version });
     if (url.pathname === '/readyz') {
-      const ready = MOCK_MODE || ACTIVE_REGIONS.every((region) => {
-        const item = monitors[region];
-        return item.lastSuccessAt && !item.lastError && (Date.now() - new Date(item.lastSuccessAt).getTime()) / 1000 <= staleAfterSeconds();
-      });
+      const ready = ACTIVE_REGIONS.every(region => monitoring.health(monitors[region], staleAfterSeconds()).ok);
       return sendJson(res, ready ? 200 : 503, { ok: ready, version: APP_VERSION });
     }
     if (url.pathname.startsWith('/api/')) {

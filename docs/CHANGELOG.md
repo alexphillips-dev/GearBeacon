@@ -2,6 +2,27 @@
 
 The `0.1.x` series records GearBeacon's private pre-1.0 development milestones. The first release promoted to `main` is v1.0.0.
 
+## v1.4.5 — Reliable startup after large restores
+
+- Includes all v1.4.3 and v1.4.4 development changes since v1.4.2.
+- Startup fills missing Activity fields in one database operation. It preserves existing values and skips entries without recoverable details so large histories no longer trigger repeated writes.
+- The browser pagination test resets both Store histories so scheduled mock checks cannot change the expected page count.
+
+## v1.4.4 — Container updates (development)
+
+- Includes all v1.4.3 development changes below since the last stable release, v1.4.2.
+- Docker builds now update the Alpine BusyBox, shell and SSL client packages. The build contract checks that all three stay on the upgrade list.
+
+## v1.4.3 — Purchase safeguards, reliable recovery and monitoring (development)
+
+- Removing a watch, marking it purchased or making a selected plan ineligible now pauses its purchase instruction in the same transaction. Reversing the edit requires fresh authorization.
+- Long backup intervals use a persistent deadline. Mock primary backups rotate separately. Older files without a matching backup record are preserved.
+- Restore checks the backup structure before writing, retains Activity and product history beyond 100,000 entries, clears obsolete observations and delivery jobs, and refreshes schedules and browser settings.
+- Incomplete Store responses preserve confirmed inventory. Health indicators distinguish partial checks, and automatic and manual polls respect the longest Store wait.
+- Fixed missed available-at-target alerts after a rapid price change. Pausing or removing a watch cancels unsent individual messages. Daily digests inside quiet hours move to the end of the quiet window.
+- Regional navigation clears selections and scopes browser alerts to the selected Store. Container installations show the Docker update command.
+- The platform workflow runs the full server test suite. New monitoring, delivery scheduling and recovery modules have strict TypeScript checks.
+
 ## v1.4.2 — Reliable actions, monitoring, delivery, and deployment
 
 Prepared November 3, 2026. Includes every change since v1.4.1. See the [complete release notes](RELEASE_NOTES.md).

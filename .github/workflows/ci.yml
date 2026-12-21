@@ -30,30 +30,8 @@ jobs:
         run: |
           npm run build
           npm run check
-      - name: Fresh install, development and 1.0.x upgrades, reliability, recovery and integration tests
-        run: node --no-warnings scripts/self-test.mjs
-      - name: Audit regressions for confirmation, restore, privacy, health and SMTP
-        run: node --no-warnings scripts/audit-regression-test.mjs
-      - name: Deterministic fault, restart, recovery and scale tests
-        run: node --no-warnings scripts/fault-test.mjs
-      - name: Exact variants, conditions, collections and recovery
-        run: node --no-warnings scripts/precision-test.mjs
-      - name: Stock insights, coverage and collection readiness
-        run: node --no-warnings scripts/insights-test.mjs
-      - name: Collection quantities, spending and alert modes
-        run: node --no-warnings scripts/collections-test.mjs
-      - name: Watchlist overview, collection destinations, archiving and undo
-        run: node --no-warnings scripts/watch-workflow-test.mjs
-      - name: Saved views and effective alert explanations
-        run: node --no-warnings scripts/views-alerts-test.mjs
-      - name: Collection budget alerts and stable Activity pages
-        run: node --no-warnings scripts/budget-alerts-test.mjs
-      - name: Alert delivery and freshness tests
-        run: node --no-warnings scripts/alert-delivery-test.mjs
-      - name: Activity context and branch-aware update checks
-        run: node --no-warnings scripts/activity-context-test.mjs && node --no-warnings scripts/update-notice-test.mjs
-      - name: Authorized purchases, uncertainty and recovery
-        run: node --no-warnings scripts/auto-buy-test.mjs
+      - name: Server integration and regression suites
+        run: npm test
       - name: Verify update helper safety, startup and recovery
         run: npm run test:update-helpers
       - name: Verify source launchers from outside the checkout
@@ -207,4 +185,4 @@ jobs:
         shell: bash
         env:
           EXPECTED_BUILD_COMMIT: ${{ github.sha }}
-        run: node scripts/standalone-smoke.mjs dist/standalone/GearBeacon-v1.4.2-*/
+        run: node scripts/standalone-smoke.mjs dist/standalone/GearBeacon-v1.4.5-*/

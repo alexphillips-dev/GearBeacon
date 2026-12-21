@@ -1,3 +1,4 @@
+"use strict";
 // GearBeacon email rendering and SMTP MIME composition.
 // Kept dependency-free so the same implementation works in source, Docker, and standalone builds.
 // @ts-nocheck

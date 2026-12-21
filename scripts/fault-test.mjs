@@ -157,7 +157,7 @@ await Promise.all([mkdir(dataDir), mkdir(secondaryDir)]);
 try {
   await startServer();
   let status = await fetchJson('/api/status');
-  assert(status.version === '1.4.2' && status.productCount === 6, 'Fault suite did not start on the v1.4.2 six-product baseline.');
+  assert(status.version === '1.4.5' && status.productCount === 6, 'Fault suite did not start on the v1.4.5 six-product baseline.');
 
   // Watch writes are already committed before the response. An unrelated SQLite
   // writer must not trigger a delayed whole-state save that crashes the server.
@@ -173,22 +173,30 @@ try {
   try {
     assert(Boolean(durableWatch.prepare("SELECT 1 FROM watchlist WHERE region='us' AND slug='uvc-ai-turret'").get()), 'The watch was not committed before the API response.');
   } finally { durableWatch.close(); }
-  assert((await fetchJson('/api/status')).version === '1.4.2', 'Server did not recover after an unrelated SQLite writer released its lock.');
+  assert((await fetchJson('/api/status')).version === '1.4.5', 'Server did not recover after an unrelated SQLite writer released its lock.');
   await fetchJson('/api/watch/uvc-ai-turret', { method:'DELETE' });
 
   // 429 handling must preserve state and never schedule before Retry-After.
-  await post('/api/mock/fault', { rateLimitOnceSeconds:120 });
+  await post('/api/mock/fault', { rateLimitOnceSeconds:2 });
   const limited = await post('/api/check', {}, 502);
   assert(limited.ok === false, 'Injected HTTP 429 did not fail the active check.');
   status = await fetchJson('/api/status');
   assert(status.retryAfterAt && status.nextCheckAt && new Date(status.nextCheckAt) >= new Date(status.retryAfterAt), 'Retry-After was not honored by the next monitor schedule.');
   assert((await fetchJson('/api/products')).count === 6, 'HTTP 429 altered the last-known-good product catalog.');
+  const waiting = await post('/api/check', {}, 429);
+  assert(waiting.skipped && waiting.retryAfterAt === status.retryAfterAt, 'Manual check cleared Retry-After.');
+  assert((await fetchJson('/api/status')).cycle === status.cycle,'Rate limit advanced the monitor cycle.');
+  await delay(Math.max(0, Date.parse(status.retryAfterAt) - Date.now() + 50));
   await post('/api/mock/fault', { reset:true });
   assert((await post('/api/check')).ok, 'Monitor did not recover after the rate-limit fault cleared.');
 
   // Repeated partial catalogs must not convert an omitted product to sold out or unlisted.
   await post('/api/mock/fault', { partialOmitSlugs:['unas-pro'] });
   for (let attempt = 0; attempt < 3; attempt += 1) assert((await post('/api/check')).catalogHealth === 'degraded', 'Partial catalog was not marked degraded.');
+  const degraded = await fetchJson('/api/status');
+  assert(!degraded.health.ok && degraded.consecutiveFailures === 3, 'Repeated partial catalogs were healthy.');
+  assert(!(await fetchJson('/readyz',{},503)).ok && (await fetchJson('/healthz')).ok, 'Readiness and liveness were conflated.');
+  assert((await fetchJson('/api/operations')).summary.state !== 'healthy','Operations did not report degraded coverage.');
   const preserved = await fetchJson('/api/products/unas-pro');
   assert(preserved.product.inStock && !preserved.product.unlisted, 'Partial catalogs changed the omitted product instead of preserving last-known-good state.');
   const partialEvents = await fetchJson('/api/activity?type=status_change&search=unas-pro');
@@ -247,7 +255,7 @@ try {
   await stopServer();
 
   // Startup removes only aged backup temp files from dead processes.
-  const backupDirectory = join(dataDir, 'backups');
+  const backupDirectory = join(dataDir, 'mock-backups');
   await mkdir(secondaryDir, { recursive:true });
   const stamp = '2020-01-01T00-00-00-000Z';
   const uuid = '00000000-0000-4000-8000-000000000001';

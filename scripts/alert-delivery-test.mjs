@@ -15,17 +15,24 @@ const socket = net.createServer();
 await new Promise((done) => socket.listen(0, '127.0.0.1', done));
 const port = socket.address().port;
 const base = `http://127.0.0.1:${port}`;
+let beforeWebhookResponse;
 const received = []; let rejectWebhook = false; let dropWebhook = false; let interruptWebhook = false;
 const webhook = http.createServer((req, res) => {
   if (dropWebhook && req.url !== '/ntfy') { req.socket.destroy(); return; }
   let body = ''; req.on('data', (chunk) => { body += chunk; });
-  req.on('end', () => {
+  req.on('end', async () => {
     if (interruptWebhook && req.url !== '/ntfy') {
       res.writeHead(200); res.write('partial');
       setImmediate(() => res.socket?.destroy());
       return;
     }
     received.push({ channel:req.url === '/ntfy' ? 'ntfy' : 'webhook', body:req.url === '/ntfy' ? body : JSON.parse(body) });
+    if (beforeWebhookResponse && req.url !== '/ntfy') {
+      const action=beforeWebhookResponse;
+      beforeWebhookResponse=null;
+      try { await action(); } finally { res.writeHead(503); res.end('unavailable'); }
+      return;
+    }
     res.writeHead(rejectWebhook && req.url !== '/ntfy' ? 503 : 200); res.end('ok');
   });
 });
@@ -196,7 +203,7 @@ try {
   const failedOperations=await request('/api/operations');
   assert.equal(failedOperations.notifications.queue.failed,1);
   assert.equal(failedOperations.summary.issues.find(item=>item.settingsSection==='delivery')?.settingsTab,'operations');
-  await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502);
+  await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502); await delay(1050);
   dropWebhook=false;
   await request('/api/mock/fault',{reset:true}); await check();
   await waitFor(()=>queue().find(row=>row.id===outageJob.id)?.status==='sent','Outage recovery did not resend the failed job');
@@ -211,7 +218,7 @@ try {
   await request('/api/notifications/retry-failed',{});
   await waitFor(()=>queue().find(row=>row.id===interruptedJob.id)?.status==='failed','Interrupted response did not exhaust its retry limit');
   assert.equal(queue().find(row=>row.id===interruptedJob.id).last_error,'Notification response was interrupted.');
-  await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502);
+  await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502); await delay(1050);
   interruptWebhook=false;
   await request('/api/mock/fault',{reset:true}); await check();
   await waitFor(()=>queue().find(row=>row.id===interruptedJob.id)?.status==='sent','Outage recovery did not resend the interrupted response');
@@ -223,7 +230,7 @@ try {
   dropWebhook=true;
   await request('/api/notifications/retry-failed',{});
   await waitFor(()=>queue().find(row=>row.id===partialRecoveryJob.id)?.status==='failed','Partial recovery fixture did not fail');
-  await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502);
+  await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502); await delay(1050);
   const recoveryWindow=()=>query("SELECT value FROM meta WHERE key='monitor_recovery_since_us'")[0]?.value || null;
   const partialWindow=recoveryWindow(); assert.ok(partialWindow,'Store failure did not persist its recovery window');
   await request('/api/mock/fault',{partialOmitSlugs:['unas-pro']}); await check();
@@ -245,7 +252,7 @@ try {
   dropWebhook=true;
   await request('/api/notifications/retry-failed',{});
   await waitFor(()=>queue().find(row=>row.id===restartRecoveryJob.id)?.status==='failed','Restart recovery fixture did not fail');
-  await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502);
+  await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502); await delay(1050);
   assert.ok(recoveryWindow(),'Store failure did not persist a window before restart');
   await stop();
   dropWebhook=false;
@@ -284,7 +291,7 @@ try {
   assert.equal((await details()).product.freshness.state,'stale','Partial catalog was presented as fresh');
   assert.equal((await request(`/api/products/${encodeURIComponent(black)}?region=ca`)).product.freshness.state,'confirmed','US failure contaminated Canada');
   await request('/api/mock/fault',{reset:true}); await check();
-  await restock(); agePending(2); await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502);
+  await restock(); agePending(2); await request('/api/mock/fault',{rateLimitOnceSeconds:1}); await request('/api/check',{},'POST',502); await delay(1050);
   received.length=0; await deliver(); assert.equal(received[0].body.event.deliveryContext.freshness.state,'stale');
   await request('/api/mock/fault',{reset:true}); await check();
 
@@ -356,6 +363,68 @@ try {
   assert.equal((await request('/api/status')).storage.schemaVersion,15);
   assert.equal((await collection(project)).channels,null);
   assert.ok(query('SELECT COUNT(*) AS count FROM backup_log')[0].count>backups,'Migration did not make a safety backup');
+  // A digest that always overlaps quiet hours moves to their end, including overnight.
+  const clockAt=minutes=>new Date(Date.now()+60000*minutes).toISOString().slice(11,16);
+  const quietHoursEnd=clockAt(120);
+  await request('/api/config',{config:{notificationTimeZone:'UTC',notificationCooldownMinutes:0,quietHoursEnabled:true,
+    quietHoursStart:clockAt(-60),quietHoursEnd,digestEnabled:true,digestTime:clockAt(15)}},'PUT');
+  const slug='u7-pro-xgs';
+  const change=async(status,price,times=1)=>{
+    await request('/api/mock/product/'+slug,{status,price});
+    for(let i=0;i<times;i++) await check();
+  };
+  const watchJobs=()=>queue().filter(row=>JSON.parse(row.payload_json).slug===slug);
+  await change('SoldOut','$299.00',2);
+  const originalRegion=await request('/api/data/export');
+  await request('/api/watch',{slug,rule:{availableUnderTarget:true,targetPrice:300,channels:['webhook']}});
+  await change('Available','$350.00');
+  assert.equal(watchJobs().length,0);
+  await change('Available','$290.00',2);
+  assert.equal(watchJobs().length,1,'Missed rapid price crossing after above-target restock');
+  const deferred=watchJobs()[0];
+  assert.equal(deferred.next_attempt_at.slice(11,16),quietHoursEnd);
+  assert.ok(Date.parse(deferred.next_attempt_at)>Date.now()+115*60000);
+  await request('/api/watch/bulk',{slugs:[slug],action:'pause'});
+  assert.equal(watchJobs()[0].status,'cancelled');
+  await request('/api/watch/bulk',{slugs:[slug],action:'resume'});
+  await change('SoldOut','$290.00',2);
+  await change('Available','$350.00');
+  await change('Available','$290.00');
+  assert.equal(watchJobs().length,1,'Target price was not yet reconfirmed');
+  await check();await check();
+  assert.equal(watchJobs().length,2,'Return to the retained price should trigger exactly once');
+  assert.equal(JSON.parse(watchJobs().at(-1).payload_json).previousPrice,'$350.00');
+  assert.equal(watchJobs().at(-1).status,'pending');
+  edit("UPDATE notification_queue SET status='failed' WHERE id=?",watchJobs().at(-1).id);
+  await request('/api/watch/'+slug,undefined,'DELETE');
+  assert.equal(watchJobs().at(-1).status,'cancelled');
+  await request('/api/watch',{slug});
+  await change('SoldOut','$290.00',2);await change('Available','$290.00');
+  assert.equal(watchJobs().at(-1).status,'pending');
+  await request('/api/data/import',{backup:originalRegion});
+  assert.ok(watchJobs().every(row=>row.status==='cancelled'));
+  received.length=0;await deliver();
+  assert.ok(!received.some(item=>JSON.stringify(item.body).includes(slug)),'Cancelled alert was delivered');
+  // A failed send already in flight must not resurrect a cancelled job.
+  await request('/api/watch',{slug,rule:{channels:['webhook'],restock:true}});
+  await change('Available','$299.00');
+  const inFlight=watchJobs().at(-1);
+  assert.equal(inFlight.status,'pending');
+  beforeWebhookResponse=()=>request('/api/watch/bulk',{slugs:[slug],action:'pause'});
+  await deliver();
+  assert.equal(beforeWebhookResponse,null);
+  assert.equal(watchJobs().find(row=>row.id===inFlight.id).status,'cancelled');
+  await request('/api/watch/bulk',{slugs:[slug],action:'resume'});
+  await request('/api/notifications/preferences',{allActivity:true},'PUT');
+  await change('SoldOut','$299.00',2);
+  await change('Available','$299.00');
+  const globalJob=watchJobs().at(-1);
+  assert.equal(JSON.parse(globalJob.payload_json).allActivityRoute,true);
+  await request('/api/watch/bulk',{slugs:[slug],action:'pause'});
+  assert.equal(watchJobs().at(-1).status,'pending','Pausing an individual watch disabled All activity');
+  await deliver();
+  assert.equal(watchJobs().find(row=>row.id===globalJob.id).status,'sent');
+  assert.equal(watchJobs().find(row=>row.id===inFlight.id).status,'cancelled');
   console.log('ALERT DELIVERY TEST PASSED: routes/defaults/previews, cancellation, delayed snapshots and email/digests, expiry/retries, variant and regional freshness, collections, recovery and v12 migration.');
 } catch (err) { console.error(output.slice(-2000)); throw err; }
 finally { await stop(); await new Promise(done=>webhook.close(done)); await rm(dataDir,{recursive:true,force:true}); }

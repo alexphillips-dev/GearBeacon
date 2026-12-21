@@ -153,8 +153,16 @@ try {
   const event={id:'restore-collision-fixture',type:'restock',slug:black,name:'Restore collision',detectedAt:new Date().toISOString(),region:'us'};
   colliding.regions.us.events=[event];
   colliding.regions.ca.events=[{...event,region:'ca'}];
-  await request('/api/data/preview',{backup:colliding});
+  await request('/api/data/preview',{backup:colliding},'POST',400);
   await request('/api/data/import',{backup:colliding},'POST',400);
+  // Keep a genuine late failure in the second region to exercise rollback.
+  colliding.regions.ca.events[0].id='restore-rollback-fixture';
+  const restoreDb=new DatabaseSync(join(dataDir,'gearbeacon.mock.sqlite3'));
+  try {
+    restoreDb.exec("CREATE TRIGGER fail_restore BEFORE INSERT ON events WHEN NEW.id='restore-rollback-fixture' BEGIN SELECT RAISE(ABORT,'injected restore failure'); END");
+    await request('/api/data/preview',{backup:colliding});
+    await request('/api/data/import',{backup:colliding},'POST',400);
+  } finally { restoreDb.exec('DROP TRIGGER IF EXISTS fail_restore'); restoreDb.close(); }
   assert.equal((await details()).product.name,originalName,'A later-region restore failure left the first region changed.');
   assert.deepEqual((await request('/api/data/export')).regions.us.events,plain.regions.us.events,'A failed restore replaced existing activity.');
   await request(`/api/collections/${id}`,{archived:false},'PUT');

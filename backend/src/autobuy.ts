@@ -62,6 +62,15 @@ function createAutoBuy({ db, regions, mock, getProduct, eligible, purchased, not
     const current = ruleRow(row.rule_id);
     if (current?.authorization === row.authorization) changeRule(current.id, state === 'unknown' ? 'attention' : 'paused', code);
   }
+  // Run inside each eligibility-changing write. A remove/add between heartbeats
+  // must never revive a previous purchase instruction.
+  function invalidateIneligible(region) {
+    const rows = db.prepare("SELECT * FROM auto_buy_rules WHERE state='armed' AND region=?").all(region);
+    for (const row of rows) {
+      const config = JSON.parse(row.config_json);
+      if (!eligible(region, row.slug, config.collectionId, config.quantity)) pause(row.id, 'removed');
+    }
+  }
   function maintain() {
     const now = Date.now();
     for (const row of db.prepare("SELECT * FROM auto_buy_rules WHERE state='armed'").all()) {
@@ -321,7 +330,7 @@ function createAutoBuy({ db, regions, mock, getProduct, eligible, purchased, not
   for (const row of db.prepare("SELECT * FROM auto_buy_attempts WHERE state IN ('preparing','submitting')").all()) {
     attention(row,row.state === 'submitting' ? 'unknown' : 'interrupted',row.state === 'submitting' ? 'unknown' : 'attention');
   }
-  return { status, save, pause, pauseAll, observe, authenticate, heartbeat, claim, authorize, complete, report, resolve, disconnect, startPairing, pair, restore, exportData, validateImport, importData, pairingForRollback, restorePairingAfterRollback,
+  return { status, save, pause, pauseAll, invalidateIneligible, observe, authenticate, heartbeat, claim, authorize, complete, report, resolve, disconnect, startPairing, pair, restore, exportData, validateImport, importData, pairingForRollback, restorePairingAfterRollback,
     rule:(region,slug)=>publicRule(db.prepare('SELECT * FROM auto_buy_rules WHERE region=? AND slug=?').get(region,slug)),
     attempt:(c,id)=>publicAttempt(owned(c,id)),
   };

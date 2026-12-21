@@ -4,6 +4,8 @@ When GearBeacon confirms an update, a compact blue **update available · vX.Y.Z*
 
 Checks run on the server at startup and every 24 hours, even with no browser open. Open browsers receive the shared result during their normal refresh. **Check for updates** in Settings performs a manual check. Concurrent checks share one request sequence; browser refreshes never trigger additional requests to GitHub.
 
+When the server identifies a container image, update preparation shows the Docker helper. Run it on the host from the Compose project directory. For installations without image metadata, choose the command that matches how you installed GearBeacon.
+
 GearBeacon does not automatically download or install updates. Use the existing installation or deployment update procedure, including its backup confirmation, when you choose to update.
 
 ## Verifying installation packages

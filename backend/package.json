@@ -1,6 +1,6 @@
 {
   "name": "gearbeacon-backend",
-  "version": "1.4.2",
+  "version": "1.4.5",
   "private": true,
   "description": "Private self-hosted Ubiquiti product monitor with a browser dashboard and server-side notifications",
   "license": "Apache-2.0",

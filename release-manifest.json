@@ -1,11 +1,11 @@
 {
   "name": "GearBeacon",
-  "latestVersion": "1.4.2",
-  "publishedAt": "2026-11-03T00:00:00Z",
-  "downloadUrl": "https://github.com/alexphillips-dev/GearBeacon/releases/tag/v1.4.2",
-  "releasePageUrl": "https://github.com/alexphillips-dev/GearBeacon/releases/tag/v1.4.2",
+  "latestVersion": "1.4.5",
+  "publishedAt": "2026-12-21T00:00:00Z",
+  "downloadUrl": "https://github.com/alexphillips-dev/GearBeacon/releases/tag/v1.4.5",
+  "releasePageUrl": "https://github.com/alexphillips-dev/GearBeacon/releases/tag/v1.4.5",
   "minimumSchemaVersion": 4,
   "maximumSchemaVersion": 15,
   "minimumNodeVersion": "22.13.0",
-  "releaseNotes": "GearBeacon v1.4.2 includes every change since v1.4.1: fixed Watchlist auto-buy action placement; independent restock-date confirmation and alerts; exact restock insights; polling-aware health; safe product restore validation and IPv6 support-bundle redaction; bounded SMTP connection and TLS setup with accepted-message deduplication; native service permissions, build identity and Windows exit reporting; updated development and security tooling. Schema v15 and export format v10 are unchanged. See the curated release notes for upgrade guidance."
+  "releaseNotes": "GearBeacon v1.4.5 fixes purchase invalidation, backup scheduling and isolation, portable recovery, slow startup after large restores, stock confirmation, rate limits, monitoring health, delayed notifications, regional navigation and Docker update guidance. Container builds also update the Alpine BusyBox, shell and SSL client packages. Schema v15 and export format v10 remain unchanged."
 }

@@ -113,8 +113,8 @@ try {
   await request('/api/mock/fault', { reset:true }); await observe({ status:'Available' });
   assert.equal((await alerts()).length, 2, 'Unknown evidence rearmed readiness.');
   const beforeFailure = query("SELECT COUNT(*) AS count FROM inventory_history WHERE region='us'")[0].count;
-  await request('/api/mock/fault', { rateLimitOnceSeconds:120 });
-  await request('/api/check', {}, 'POST', 502);
+  await request('/api/mock/fault', { rateLimitOnceSeconds:1 });
+  await request('/api/check', {}, 'POST', 502); await delay(1050);
   assert.equal((await collection(project)).readiness.unknown, 2);
   assert.equal(query("SELECT COUNT(*) AS count FROM inventory_history WHERE region='us'")[0].count, beforeFailure, 'Failed checks recorded new inventory evidence.');
   await request('/api/mock/fault', { reset:true }); await check();

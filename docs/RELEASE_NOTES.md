@@ -1,39 +1,46 @@
-# GearBeacon v1.4.2 — Reliable actions, monitoring, delivery, and deployment
+# GearBeacon v1.4.5 — Purchase safeguards, reliable recovery and monitoring
 
-This patch includes every change since the last main release, v1.4.1. GearBeacon remains a private, single-owner, self-hosted UniFi Store monitor. Monitoring and notification delivery continue on the server while the browser is closed.
+This release includes both development updates, v1.4.3 and v1.4.4, and all other changes since v1.4.2. The SQLite schema stays at v15 and the portable backup format stays at v10.
 
-## Watchlist and restock dates
+## Before upgrading
 
-- Set up auto-buy stays directly above Alert rules, Purchased, and Remove in a shared bottom action area. Collection chips and variable product details stay above the actions. Grid, compact, and mobile layouts retain all controls.
-- Watched products announce a newly published restock date after two matching complete Store observations, including dates published alongside a sellout. Global and per-watch controls apply to server channels, browser notifications, grouped messages, and email. Changed or removed dates also require confirmation.
-- Restock dates are confirmed independently from sellout status, including when the date first appears or changes on the second sellout check. Insights count actual restocks without counting date announcements as stock availability.
-- Health freshness follows the configured polling interval after settings changes and startup.
+Review **Operations > Purchases** if you previously removed and re-added a watch or reversed a purchase plan change. Pause any instruction you no longer want. GearBeacon cannot reconstruct past reversals or recall an order already submitted.
 
-## Delivery, restore, and privacy
+## Watches and purchasing
 
-- SMTP connection and TLS setup have bounded deadlines so a stalled mail server cannot block the delivery worker indefinitely. A successful final DATA response counts as accepted even if QUIT fails, preventing that cleanup failure from resending a message.
-- Restore preview and import reject malformed product records before creating a backup or changing application state. Valid legacy snapshots remain supported.
-- Support bundles redact IPv6 addresses and address fields alongside existing IPv4 redaction.
+- Removing a watch or marking it purchased now pauses its purchase instruction immediately. This applies to individual and bulk actions.
+- Archiving a selected collection, removing an item or reducing the remaining quantity below the authorized amount also pauses the instruction. Undoing an edit requires fresh authorization to resume purchasing.
+- Queued and preparing attempts are cancelled when eligibility is lost. The optional experimental checkout companion still requires separate owner authorization.
 
-## Native deployment and tooling
+## Backups and restore
 
-- Linux/macOS installation and updates explicitly set readable web-file permissions under restrictive administrator umasks, while private data permissions remain separate.
-- Native installers preserve build-info.json so prerelease versions, update channels, and source commits remain identifiable. Reinstallation removes stale metadata when the package does not include it.
-- Windows Scheduled Task launchers forward the application exit code. Existing task installations need the updated installer rerun; replacing application files alone does not update the launcher.
-- Updated pinned CI/security actions, Playwright, axe-core, and container security packages. Added deterministic regression coverage for these monitoring, delivery, restore, privacy, and deployment fixes.
-- Displayed versions, changelog headings, update messages, and GitHub release titles consistently use a lowercase `v` prefix. Container builds install the fixed Alpine musl, musl-utils, and zlib packages alongside OpenSSL updates.
+- Long backup intervals up to 720 hours use a persistent deadline that survives restarts and unrelated settings changes. An overdue backup runs once.
+- Mock primary backups now rotate in `mock-backups`. Earlier files stay in place. GearBeacon preserves files without a matching backup record and excludes them from automatic selection and rotation.
+- Preview and restore reject incomplete regional data before replacing existing records. Large Activity and product histories retain entries beyond 100,000 rows. Restore reports the saved counts.
+- Startup fills in missing Activity fields in one database operation. It preserves existing values and skips unnecessary writes when older entries lack names or product IDs.
+- Restoring a region clears obsolete observations and queued inventory alerts. The dashboard refreshes settings, notification preferences and Activity, and the server reschedules polling.
 
-## Upgrading from v1.4.1
+## Monitoring and notifications
 
-1. Prepare and verify a backup before replacing application files. Retain the compatible database and matching installation key for rollback.
-2. Install the matching v1.4.2 server files or image. If you use the optional checkout companion, update it from the matching Source archive and keep its private vault with the original account.
-3. Restart GearBeacon and hard-refresh the dashboard. Rerun the matching Windows installer if the Scheduled Task launcher needs updating.
-4. SQLite schema v15 and portable export format v10 remain unchanged. Existing watches, rules, collections, history, settings, encrypted integrations, and owner access are retained.
+- Malformed or incomplete Store responses preserve confirmed stock and pending evidence. The dashboard, Operations and readiness checks distinguish degraded coverage from a complete catalog. Sustained failures trigger the configured operational warning.
+- Manual and scheduled checks respect the longest Store retry deadline, including across restarts.
+- Exact and Any variant watches recognize rapid price changes after an above-target restock, including a return to the original price, without duplicate alerts.
+- Pausing or removing a watch cancels unsent individual alerts and prevents failed sends from reviving them. Independent All activity routes remain available.
+- Digests inside quiet hours wait until the first allowed local minute, including across midnight and daylight-saving changes. Immediate restocks retain their override.
 
-Source installations require Node.js 22.13 or newer. The optional auto-buy feature remains experimental and requires explicit owner authorization, a reusable saved payment method, and a separately running companion. Automated checkout validation uses isolated fixtures; real-account compatibility remains dependent on owner setup. This change does not initiate an update or purchase.
+## Dashboard, deployment and testing
 
-See [the changelog](CHANGELOG.md) for earlier versions and [.github/RELEASE_CHECKLIST.md](../.github/RELEASE_CHECKLIST.md) for candidate and stable publication requirements.
+- Changing Stores through the picker, Activity, collections or notification links clears stale selections and drafts. Browser alert history is scoped to each Store.
+- Update preparation shows the Docker helper for detected containers and distinguishes local and Compose commands when image metadata is unavailable.
+- Docker builds upgrade Alpine BusyBox, its shell and the SSL client. The build contract checks for these packages.
+- Platform CI runs the full server suite. New recovery, catalog validation and delivery scheduling modules use strict TypeScript checks. Expanded tests cover restart, restore, delayed alerts, regional navigation, multi-store pagination and purchase reversals.
 
-[Full comparison: v1.4.1…v1.4.2](https://github.com/alexphillips-dev/GearBeacon/compare/v1.4.1...v1.4.2)
+## Upgrading from v1.4.2
+
+1. Create and verify a backup. Retain the compatible database and matching installation key for rollback.
+2. Install the matching v1.4.5 server files or image. If you use the checkout companion, update it from the matching Source archive and keep its vault with the original account.
+3. Restart GearBeacon, hard-refresh your browser and confirm the next Store check and backup settings.
+
+Source installations require Node.js 22.13 or newer. See the [changelog](https://github.com/alexphillips-dev/GearBeacon/blob/v1.4.5/docs/CHANGELOG.md) for earlier versions.
 
 GearBeacon remains independent from Ubiquiti. UniFi and Ubiquiti are trademarks of Ubiquiti Inc.

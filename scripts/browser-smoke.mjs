@@ -55,7 +55,7 @@ function startServer() {
       MOCK_MODE: '1',
       PORT: String(port),
       POLL_SECONDS: '60',
-      REGIONS: 'us',
+      REGIONS: 'us,ca',
       GEARBEACON_DATA_DIR: testRoot,
       GEARBEACON_SKIP_LEGACY_IMPORT: '1',
       GEARBEACON_GITHUB_RELEASE_API: '',
@@ -199,8 +199,8 @@ try {
   await assertAccessible('Owner setup screen');
   await evaluate(`(() => {
     document.getElementById('setupToken').value = 'v19-browser-setup-token';
-    document.getElementById('authPassword').value = 'v1.4.2 browser owner password';
-    document.getElementById('authPasswordConfirm').value = 'v1.4.2 browser owner password';
+    document.getElementById('authPassword').value = 'v1.4.5 browser owner password';
+    document.getElementById('authPasswordConfirm').value = 'v1.4.5 browser owner password';
     document.getElementById('authForm').requestSubmit();
   })()`);
   await waitForBrowser("!document.getElementById('appShell').classList.contains('hidden') && app.products.length >= 5", 'Authenticated dashboard did not load');
@@ -666,7 +666,23 @@ try {
   await evaluate("document.getElementById('closeProductDialog').click(); document.querySelector('[data-tab=\"settings\"]').click(); document.getElementById('settingsTabData').click()");
   await waitForBrowser("!document.getElementById('settingsPanelData').hidden && document.getElementById('settingsPanelNotifications').hidden", 'Data settings tab failed');
   const recoverySettings = await evaluate("({ activityRetention:document.getElementById('configEventRetention').value, secondaryDirectory:document.getElementById('configSecondaryBackupDir').value, encrypted:document.getElementById('configSecondaryEncrypted').checked, hasPrimaryTest:Boolean(document.getElementById('testPrimaryBackup')), hasSecondaryTest:Boolean(document.getElementById('testSecondaryBackup')) })");
-  assert(recoverySettings.activityRetention === '365' && recoverySettings.secondaryDirectory === '' && !recoverySettings.encrypted && recoverySettings.hasPrimaryTest && recoverySettings.hasSecondaryTest, `v1.4.2 recovery settings are incomplete: ${JSON.stringify(recoverySettings)}`);
+  assert(recoverySettings.activityRetention === '365' && recoverySettings.secondaryDirectory === '' && !recoverySettings.encrypted && recoverySettings.hasPrimaryTest && recoverySettings.hasSecondaryTest, `v1.4.5 recovery settings are incomplete: ${JSON.stringify(recoverySettings)}`);
+  const restoredForm=await evaluate(`(async()=>{
+    const snapshot=await api('/api/data/export');
+    const expected=app.config.config.pollSeconds;
+    await api('/api/config',{method:'PUT',body:JSON.stringify({config:{...app.config.config,pollSeconds:86400}})});
+    await refreshConfiguration();
+    const originalConfirm=window.confirm;
+    try {
+      window.confirm=()=>true;
+      await importDataFile(new File([JSON.stringify(snapshot)],'recovery.json'));
+    } finally { window.confirm=originalConfirm; }
+    const shown=Number(document.getElementById('configPollSeconds').value);
+    await saveDataConfiguration({preventDefault(){}});
+    const saved=(await api('/api/config')).config.pollSeconds;
+    return {expected,shown,saved};
+  })()`);
+  assert(restoredForm.expected!==86400 && restoredForm.shown===restoredForm.expected && restoredForm.saved===restoredForm.expected,'A Data save overwrote restored settings: '+JSON.stringify(restoredForm));
   const browserBackup = await evaluate(`(async () => {
     const backup = await api('/api/data/export/encrypted', { method:'POST', body:JSON.stringify({ passphrase:'browser backup passphrase' }) });
     const preview = await api('/api/data/preview', { method:'POST', body:JSON.stringify({ backup, passphrase:'browser backup passphrase' }) });
@@ -732,7 +748,7 @@ try {
 
   await evaluate("document.getElementById('logoutBtn').click()");
   await waitForBrowser("!document.getElementById('authGate').classList.contains('hidden')", 'Browser logout did not return to the owner gate');
-  await evaluate("(() => { document.getElementById('authPassword').value='v1.4.2 browser owner password'; document.getElementById('authForm').requestSubmit(); })()");
+  await evaluate("(() => { document.getElementById('authPassword').value='v1.4.5 browser owner password'; document.getElementById('authForm').requestSubmit(); })()");
   await waitForBrowser("!document.getElementById('appShell').classList.contains('hidden') && app.auth.authenticated", 'Browser login after logout failed');
   await evaluate("document.querySelector('[data-tab=\"settings\"]').click(); document.getElementById('settingsTabSecurity').click()");
   await evaluate("document.querySelector('[data-settings-subtab=\"security/sessions\"]').click()");
@@ -1271,12 +1287,19 @@ try {
   // Paginate more than 100 real API entries in the isolated browser fixture.
   await evaluate(`(async () => {
     const backup = await api('/api/data/export');
+    // Activity defaults to all stores. On slower runners Canada may have
+    // already polled the shared mock product overrides. Control both histories
+    // and let the live-arrival tests explicitly advance the catalog.
+    backup.settings.app_config=JSON.stringify({...JSON.parse(backup.settings.app_config),pollSeconds:86400});
+    backup.regions.ca.events=[];
     backup.regions.us.events = Array.from({ length:115 }, (_, index) => ({
       id:'pagination-' + index, region:'us', type:'restock', alertKind:'restock',
       slug:'pagination-product-' + index, name:'Pagination fixture ' + index,
       detectedAt:new Date(Date.now() - index * 1000).toISOString(), status:'Available', watchedAtDetection:false
     }));
     await api('/api/data/import', { method:'POST', body:JSON.stringify({ backup }) });
+    const page=await api('/api/activity?scope=all&limit=20');
+    if (page.count!==115 || page.events.length!==20) throw Error('Unexpected pagination fixture size: '+page.count);
     activateTab('activity'); resetActivityFilters();
   })()`);
   await waitForBrowser("app.activity.count === 115 && app.activity.limit === 20 && document.querySelectorAll('#activityList .event').length === 20", 'Default Activity page did not show only the first 20 entries');
@@ -1596,6 +1619,50 @@ try {
   assert(Object.values(freshnessResult).every(Boolean), `Freshness labels did not preserve observations or focus: ${JSON.stringify(freshnessResult)}`);
   await evaluate("closeProductDialog(); activateTab('browse'); renderProducts(true)");
   assert(await evaluate("document.querySelectorAll('#browseGrid .store-card').length>0 && [...document.querySelectorAll('#browseGrid .store-card')].every(card=>card.querySelector('[data-product-freshness]'))"), 'Browse cards lack freshness evidence');
+  const regionChecks=await evaluate(`(async()=>{
+    const slug=window.deliverySlug;
+    await api('/api/mock/fault',{method:'POST',body:JSON.stringify({partialOmitSlugs:['unas-pro']})});
+    await api('/api/check',{method:'POST'});await refresh();
+    const degraded=document.getElementById('statusTitle').textContent.includes('Incomplete');
+    await api('/api/mock/fault',{method:'POST',body:'{"reset":true}'});
+    await api('/api/check',{method:'POST'});
+    // Switch with a US request outstanding. Its eventual reply must not
+    // populate an empty destination or supply the Canadian event cursor.
+    await refresh();
+    const originalApi=api;
+    let resume;
+    const delayed=new Promise(resolve=>{ resume=resolve; });
+    api=async(path,options)=>{
+      const pending=originalApi(path,options);
+      if (path.startsWith('/api/products?') && app.currentRegion==='us') await delayed;
+      return pending;
+    };
+    app.selectedWatch.add(slug);
+    const pending=refresh(), changing=switchStoreRegion('ca');
+    resume();
+    try { await Promise.all([pending,changing]); } finally { api=originalApi; }
+    const empty=app.status.region==='ca' && !app.selectedWatch.size && !app.products.some(product=>product.watched);
+    await api('/api/watch',{method:'POST',body:JSON.stringify({slug})});
+    const project=await api('/api/collections',{method:'POST',body:JSON.stringify({name:'Region test',slugs:[slug]})});
+    await switchStoreRegion('us');
+    app.selectedWatch.add(slug); app.latestEventId='other-store';
+    await openActivityProduct(slug,'ca');
+    const isolated=app.currentRegion==='ca' && app.selectedWatch.size===0 && app.latestEventId!=='other-store';
+    closeProductDialog();
+    await bulkWatchAction('pause');
+    const active=!(await api('/api/watch/'+encodeURIComponent(slug)+'/rules')).rule.pausedUntil;
+    await switchStoreRegion('us'); app.selectedWatch.add(slug);
+    await openCollection(project.id,'ca');
+    const collection=app.currentRegion==='ca' && app.selectedWatch.size===0;
+    await api('/api/collections/'+project.id,{method:'DELETE'});
+    await api('/api/watch/'+encodeURIComponent(slug),{method:'DELETE'});
+    resetWatchFilters(); await switchStoreRegion('us'); await refresh();
+    await prepareUpdate();
+    const helpers=document.querySelectorAll('#updateResult code');
+    const commands=helpers.length===2 && helpers[1].textContent.includes('update-docker.sh');
+    return {isolated,active,collection,degraded,empty,commands};
+  })()`);
+  assert(Object.values(regionChecks).every(Boolean),'Cross-region or degraded monitoring state failed: '+JSON.stringify(regionChecks));
   await testUpdateNotice({evaluate,waitForBrowser,assertAccessible,assert,cdp,screenshotRoot});
   await testAutoBuyUi({evaluate,waitForBrowser,assertAccessible,assert,cdp,screenshotRoot});
   await testSecurityUi({evaluate,waitForBrowser,assertAccessible,assert,cdp,testRoot});
