@@ -37,7 +37,7 @@ if (/COPY --chown=node:node/.test(dockerfile) || !/COPY --chown=root:root backen
   throw new Error('Container application files must be root-owned while the process remains unprivileged.');
 }
 const upgradedContainerPackages = new Set((dockerfile.match(/^RUN apk upgrade --no-cache ([^\r\n\\]+)/m)?.[1] || '').trim().split(/\s+/));
-for (const name of ['libcrypto3', 'libssl3', 'musl', 'musl-utils', 'zlib']) {
+for (const name of ['busybox', 'busybox-binsh', 'ssl_client', 'libcrypto3', 'libssl3', 'musl', 'musl-utils', 'zlib']) {
   if (!upgradedContainerPackages.has(name)) throw new Error(`Container builds must install Alpine security updates for ${name}.`);
 }
 for (const pattern of [/read_only:\s*true/, /cap_drop:\s*\r?\n\s*- ALL/, /no-new-privileges:true/, /pids_limit:\s*256/, /\/tmp:rw,nosuid,nodev,noexec/]) {

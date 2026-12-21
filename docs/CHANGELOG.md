@@ -2,7 +2,12 @@
 
 The `0.1.x` series records GearBeacon's private pre-1.0 development milestones. The first release promoted to `main` is v1.0.0.
 
-## v1.4.3 — Purchase safeguards, reliable recovery and monitoring
+## v1.4.4 — Stable release with container updates
+
+- Includes all v1.4.3 development changes below since the last stable release, v1.4.2.
+- Docker builds now update the Alpine BusyBox, shell and SSL client packages. The build contract checks that all three stay on the upgrade list.
+
+## v1.4.3 — Purchase safeguards, reliable recovery and monitoring (development)
 
 - Removing a watch, marking it purchased or making a selected plan ineligible now pauses its purchase instruction in the same transaction. Reversing the edit requires fresh authorization.
 - Long backup intervals use a persistent deadline. Mock primary backups rotate separately. Older files without a matching backup record are preserved.

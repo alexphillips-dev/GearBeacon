@@ -1,11 +1,11 @@
 {
   "name": "GearBeacon",
-  "latestVersion": "1.4.3",
+  "latestVersion": "1.4.4",
   "publishedAt": "2026-12-21T00:00:00Z",
-  "downloadUrl": "https://github.com/alexphillips-dev/GearBeacon/releases/tag/v1.4.3",
-  "releasePageUrl": "https://github.com/alexphillips-dev/GearBeacon/releases/tag/v1.4.3",
+  "downloadUrl": "https://github.com/alexphillips-dev/GearBeacon/releases/tag/v1.4.4",
+  "releasePageUrl": "https://github.com/alexphillips-dev/GearBeacon/releases/tag/v1.4.4",
   "minimumSchemaVersion": 4,
   "maximumSchemaVersion": 15,
   "minimumNodeVersion": "22.13.0",
-  "releaseNotes": "GearBeacon v1.4.3 fixes purchase invalidation, backup scheduling and isolation, portable recovery, stock confirmation, rate limits, monitoring health, delayed notifications, regional navigation and Docker update guidance. Schema v15 and export format v10 remain unchanged."
+  "releaseNotes": "GearBeacon v1.4.4 fixes purchase invalidation, backup scheduling and isolation, portable recovery, stock confirmation, rate limits, monitoring health, delayed notifications, regional navigation and Docker update guidance. Container builds also update the Alpine BusyBox, shell and SSL client packages. Schema v15 and export format v10 remain unchanged."
 }

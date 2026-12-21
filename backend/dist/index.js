@@ -1,5 +1,5 @@
 "use strict";
-// GearBeacon v1.4.3 backend
+// GearBeacon v1.4.4 backend
 // Private, owner-operated stock monitoring for local and self-hosted installs.
 // @ts-nocheck
 const http = require('node:http');
@@ -21,7 +21,7 @@ const { validateBackupShape } = require('./recovery');
 const { createOwnerSecurity } = require('./security');
 const { secureDataDirectory, loadProtectedKey } = require('./key-protection');
 const { notificationFetch, normalizePrivateHosts, fetchWithTimeout } = require('./outbound');
-const APP_VERSION = '1.4.3';
+const APP_VERSION = '1.4.4';
 const DATABASE_SCHEMA_VERSION = 15;
 const STORE_BASE = 'https://store.ui.com';
 const REGIONS = {
