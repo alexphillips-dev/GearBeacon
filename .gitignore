@@ -9,6 +9,9 @@ backend/dist/*
 !backend/dist/security.js
 !backend/dist/key-protection.js
 !backend/dist/outbound.js
+!backend/dist/recovery.js
+!backend/dist/monitoring.js
+!backend/dist/delivery.js
 *.key.pending
 coverage/
 /build-info.json

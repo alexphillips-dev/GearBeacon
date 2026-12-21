@@ -15,7 +15,7 @@ GearBeacon is a private, self-hosted Ubiquiti and UniFi Store inventory monitor 
 
 One installation serves one owner. Monitoring and external notification delivery run on your server, even when the browser is closed. There is no GearBeacon cloud account, subscription, hosted database, analytics, or telemetry, and monitoring requires no Ubiquiti login. Optional auto-buy uses your own Store session in a separate checkout companion.
 
-**Current version: v1.4.2** · [Downloads](https://github.com/alexphillips-dev/GearBeacon/releases) · [Release notes](docs/RELEASE_NOTES.md) · [Wiki](https://github.com/alexphillips-dev/GearBeacon/wiki)
+**Current version: v1.4.3** · [Downloads](https://github.com/alexphillips-dev/GearBeacon/releases) · [Release notes](docs/RELEASE_NOTES.md) · [Wiki](https://github.com/alexphillips-dev/GearBeacon/wiki)
 
 Save named views, use a compact Watchlist, receive budget-aware collection alerts, and read [live Activity cards](docs/ACTIVITY.md) with current availability, watch and price context, delivery explanations, and automatic arrivals that preserve your reading position. GearBeacon supports [per-watch and collection delivery channels, delayed-alert context and expiry, and product freshness](docs/ALERT_DELIVERY.md), [Settings section tabs](docs/SETTINGS.md), and [branch-aware update notices](docs/UPDATES.md). It uses schema v15 and recovery export format v10, with a validated backup before migration.
 
@@ -30,7 +30,7 @@ Save named views, use a compact Watchlist, receive budget-aware collection alert
 - **Useful evidence:** Observed stock timelines, 7/30/90-day price insights, and searchable, paginated Activity with delivery outcomes and exports.
 - **Recovery and oversight:** Validated SQLite backups, encrypted exports, secondary recovery copies, restore tests, diagnostics, and owner-controlled updates. Includes [automatic update notices for the installed branch](docs/UPDATES.md).
 
-Complete valid restocks are recorded immediately; sellouts, restock-date announcements, ordinary price/status changes, and catalog disappearance require two matching complete observations. Watched items alert when a Store restock date first appears, with global and per-item controls. Failed or partial checks preserve the last-known-good state. GearBeacon observes catalog data; it does not predict stock, reserve items, or automate checkout.
+Complete valid restocks are recorded immediately; sellouts, restock-date announcements, ordinary price/status changes, and catalog disappearance require two matching complete observations. Watched items alert when a Store restock date first appears, with global and per-item controls. Failed or partial checks preserve the last-known-good state. Monitoring is read-only. Only the optional checkout companion can submit an order, after separate owner authorization. Removing a watch, marking it purchased or making its selected plan ineligible pauses auto-buy until explicitly rearmed.
 
 ## Choose an installation
 
@@ -79,6 +79,8 @@ The browser wizard walks through owner setup, Store regions, access mode, notifi
 Local mode cannot expose an unauthenticated server beyond loopback. Keep remote access private or behind a restricted HTTPS proxy. Read [Security and access](https://github.com/alexphillips-dev/GearBeacon/wiki/Security-and-Access) and [Reverse proxy](https://github.com/alexphillips-dev/GearBeacon/wiki/Reverse-Proxy) before changing exposure.
 
 ## Keep your data recoverable
+
+Mock runs keep their primary backups in `mock-backups`, separate from normal `backups`. Earlier shared backup files stay in place. Use a separate temporary data directory for testing.
 
 Live data stays in the operating system's application-data directory or Docker `/data`, outside application files. SQLite backups are listed only after validation, and a failed portable restore leaves the existing database state intact. SQLite backups and the separate `secrets.key` preserve saved state and encrypted integration credentials. Windows protects this key for the original account using DPAPI; use encrypted exports for transfers to another machine or account. See [owner security and recovery](docs/SECURITY_CONTROLS.md) for authenticator setup, session locking, backups, and verified updates. Portable encrypted exports exclude owner credentials, sessions, and local integration secrets. Auto-buy instructions restore paused. Checkout sessions and their encryption key stay on the companion host and are excluded from GearBeacon backups.
 

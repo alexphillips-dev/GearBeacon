@@ -1,3 +1,4 @@
+"use strict";
 // @ts-nocheck
 // Local owner authentication; no external identity service or runtime dependencies.
 const crypto = require('node:crypto');

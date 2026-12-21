@@ -20,6 +20,10 @@ Open the collection's **Alerts** view. Readiness, budget, and individual-item sw
 
 Collection delivery choices apply to collection-ready events. Member watches retain their own routes. Existing **Collection alerts only** behavior still suppresses individual member alerts, including All activity and immediate restocks. Routes do not bypass pauses, purchased state, archived collections, or the existing collection override rules.
 
+Pausing or removing a watch cancels its unsent individual alerts, including failed jobs awaiting retry. Resuming the watch starts with future events. A separately enabled **All activity** route can still deliver. Marking an item purchased also stops queued All activity alerts for that watch. Restoring a region cancels its old inventory deliveries and leaves operational messages and other regions alone.
+
+A digest scheduled during quiet hours waits until the first allowed local minute. This includes overnight windows and clock changes. Immediate restocks still bypass the schedule. Incomplete catalog checks leave confirmed values and pending observations unchanged.
+
 Removing a channel cancels its pending and failed deliveries. Adding a channel affects future events; it does not resend earlier events. A send already in progress cannot be recalled.
 
 ## Recover or dismiss failed deliveries

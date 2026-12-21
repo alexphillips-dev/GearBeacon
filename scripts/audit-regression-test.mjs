@@ -112,7 +112,7 @@ try {
   assert.ok(support.includes(dateA), 'Address redaction changed an ISO timestamp');
 
   const snapshot = await request('/api/data/export');
-  const before = JSON.stringify(snapshot.regions), backups = (await readdir(join(root, 'backups'))).sort();
+  const before = JSON.stringify(snapshot.regions), backups = (await readdir(join(root, 'mock-backups'))).sort();
   for (const corrupt of [() => 1, () => null, () => [], () => ({}),
     p => ({ ...p, name:null }), p => ({ ...p, slug:'wrong' }), p => ({ ...p, inStock:'yes' }),
     p => ({ ...p, category:1 }), p => ({ ...p, price:{} }), p => ({ ...p, lastSeenAt:'invalid' }),
@@ -123,12 +123,13 @@ try {
     await request('/api/data/import', 'POST', { backup:broken }, 400);
     assert.equal(JSON.stringify((await request('/api/data/export')).regions), before, 'Rejected restore changed active data');
   }
-  assert.deepEqual((await readdir(join(root, 'backups'))).sort(), backups, 'Invalid restore created a backup before validation');
+  assert.deepEqual((await readdir(join(root, 'mock-backups'))).sort(), backups, 'Invalid restore created a backup before validation');
   const legacy = { watchlist:snapshot.regions.us.watchlist, products:snapshot.regions.us.products, events:snapshot.regions.us.events };
   await request('/api/data/preview', 'POST', { backup:legacy });
   await request('/api/data/import', 'POST', { backup:legacy });
   assert.ok((await request('/api/products')).count > 0, 'Valid legacy restore broke the catalog');
 
+  await request('/api/check','POST',{});
   let config = (await request('/api/config')).config;
   await request('/api/config', 'PUT', { ...config, pollSeconds:21600 });
   assert.equal((await request('/api/status')).health.staleAfterSeconds, 64800);

@@ -39,6 +39,7 @@ applyTheme(localStorage.getItem(THEME_KEY) || 'dark');
 const CATEGORY_ORDER = ['Cloud Gateways', 'Switching', 'WiFi', 'Cameras & Physical Security', 'Door Access', 'Integrations', 'Accessories & Cables', 'Network Storage'];
 const app = {
   dataRevision: 0,
+  restoreEpoch: 0,
   auth: null,
   catalogVariants: [],
   currentRegion: initialDeepLink.get('region') || localStorage.getItem('gearbeacon.region') || null,
@@ -1115,7 +1116,7 @@ async function previewWatchImport() {
       method:'POST',
       body:JSON.stringify({ content:$('watchImportInput').value, fileName:$('watchImportInput').dataset.fileName || '' }),
     });
-    renderWatchImportPreview(preview);
+    if (preview.region === app.currentRegion) renderWatchImportPreview(preview);
   } catch (err) {
     app.watchImportPreview = null;
     $('watchImportPreview').classList.add('hidden');
@@ -1128,9 +1129,12 @@ async function previewWatchImport() {
 
 async function loadWatchImportFile(file) {
   if (!file) return;
+  const region = app.currentRegion;
   try {
     if (file.size > 200 * 1024) throw new Error('Watchlist imports must be 200 KB or smaller.');
-    $('watchImportInput').value = await file.text();
+    const text = await file.text();
+    if (region !== app.currentRegion) return;
+    $('watchImportInput').value = text;
     $('watchImportInput').dataset.fileName = file.name;
     $('watchImportFileName').textContent = file.name;
     await previewWatchImport();
@@ -1140,7 +1144,7 @@ async function loadWatchImportFile(file) {
 
 async function confirmWatchImport() {
   const slugs = [...$('watchImportResults').querySelectorAll('[data-import-slug]:checked')].map((input) => input.dataset.importSlug);
-  if (!slugs.length) return;
+  if (!slugs.length || app.watchImportPreview?.region !== app.currentRegion) return;
   const button = $('confirmWatchImport');
   button.disabled = true;
   button.textContent = 'Adding…';
@@ -1529,11 +1533,42 @@ function closeActivityDialog() {
   app.activityDialogLastFocus?.focus?.();
 }
 
+async function switchStoreRegion(region) {
+  if (region === app.currentRegion) return true;
+  if (app.collectionBusy || app.collectionNotificationBusy) {
+    toast('Wait for the collection save to finish before switching stores.', 'error');
+    return false;
+  }
+  if (!$('collectionDialog').classList.contains('hidden')) {
+    app.addWatchReturn = null;
+    closeCollectionManager();
+  }
+  if (!$('productDialog').classList.contains('hidden')) closeProductDialog();
+  if (!$('watchImportDialog').classList.contains('hidden')) closeWatchImport();
+  clearRegionState(region);
+  localStorage.setItem('gearbeacon.region', region);
+  await refresh();
+  return app.currentRegion === region && app.status?.region === region;
+}
+
+function clearRegionState(region) {
+  app.currentRegion = region;
+  app.dataRevision++;
+  app.events = [];
+  app.latestEventId = null;
+  app.selectedWatch.clear();
+  app.browseVisibleCount = 48;
+  app.watchRenderKey = app.browseRenderKey = '';
+  app.products = []; app.catalogVariants = []; app.collections = []; app.savedViews = [];
+  app.watchOverview = null;
+  app.collectionAlertsKey = app.collectionAlertId = app.collectionBulkSlugs = null;
+  clearWatchImport(true);
+  renderProducts(true);
+}
+
 async function openActivityProduct(slug, region) {
   closeActivityDialog();
-  if (region && region !== app.currentRegion) {
-    app.currentRegion = region; localStorage.setItem('gearbeacon.region', region); await refresh();
-  }
+  if (region && !await switchStoreRegion(region)) return;
   await openProductDialog(slug);
 }
 
@@ -1563,6 +1598,10 @@ function renderStatus() {
   } else if (s.checking) {
     $('statusTitle').textContent = 'Checking UniFi Store…';
     $('statusSub').textContent = s.mockMode ? 'Mock mode' : 'Live monitor';
+  } else if (s.catalogHealth === 'degraded' || (s.lastSuccessAt && s.health?.stale)) {
+    dot.classList.add('bad');
+    $('statusTitle').textContent = s.catalogHealth === 'degraded' ? 'Incomplete Store catalog' : 'Store checks delayed';
+    $('statusSub').textContent = s.lastSuccessAt ? 'Last complete check ' + relativeTime(s.lastSuccessAt) : 'Waiting for the first complete check';
   } else if (s.lastSuccessAt) {
     dot.classList.add('good');
     $('statusTitle').textContent = s.mockMode ? 'Monitor online · MOCK MODE' : 'Monitor online';
@@ -1684,8 +1723,10 @@ async function refreshSessions() {
 }
 
 async function refreshNotificationPreferences() {
+  const epoch = app.restoreEpoch;
   try {
     const result = await api('/api/notifications/preferences');
+    if (epoch !== app.restoreEpoch) return;
     app.notificationPreferences = result.preferences || app.notificationPreferences;
     renderNotificationSettings();
   } catch (err) {
@@ -1825,7 +1866,10 @@ function renderConfiguration() {
 
 async function refreshConfiguration() {
   try {
-    app.config = await api('/api/config');
+    const epoch = app.restoreEpoch;
+    const config = await api('/api/config');
+    if (epoch !== app.restoreEpoch) return;
+    app.config = config;
     renderConfiguration();
   } catch (err) {
     if ($('configResult')) { $('configResult').classList.remove('hidden'); $('configResult').textContent = `Configuration unavailable: ${err.message}`; }
@@ -2060,7 +2104,7 @@ async function refreshOperations() {
     const queue = ops.notifications.queue;
     const failures = (queue.recentFailures || []).map((item) => `<div class="failure-row"><strong class="bad-text">${escapeHtml(item.channel)} · ${escapeHtml(item.region.toUpperCase())}</strong><small>${escapeHtml(item.last_error || 'Unknown delivery error')} · ${item.attempts}/${item.max_attempts} attempts</small><button type="button" data-dismiss-failed="${item.id}" aria-label="Dismiss failed ${escapeHtml(item.channel)} delivery for ${escapeHtml(item.region.toUpperCase())}">Dismiss</button></div>`).join('');
     const backupHistory = (ops.backups.history || []).slice(0, 6).map((item) => `<div class="failure-row"><strong class="${item.status === 'failed' ? 'bad-text' : ''}">${escapeHtml(item.reason)} · ${escapeHtml(item.status)}</strong><small>${escapeHtml(item.filename || item.detail || 'No file')} · ${escapeHtml(relativeTime(item.created_at))}</small></div>`).join('');
-    $('operationsMonitoring').innerHTML = `<article class="settings-card"><span class="settings-kicker">Regions</span><h3>Store health</h3>${ops.regions.map((r) => `<div class="ops-row"><span class="connection-dot ${r.lastSuccessAt && !r.lastError ? 'enabled' : ''}"></span><div><strong>${escapeHtml(r.label)}</strong><small>${r.lastError ? escapeHtml(r.lastError) : `Last check ${escapeHtml(relativeTime(r.lastSuccessAt))} · next ${escapeHtml(relativeTime(r.nextCheckAt))}`}</small></div><b>${r.productCount || 0} products</b></div>`).join('')}</article>`;
+    $('operationsMonitoring').innerHTML = `<article class="settings-card"><span class="settings-kicker">Regions</span><h3>Store health</h3>${ops.regions.map((r) => `<div class="ops-row"><span class="connection-dot ${r.health?.ok ? 'enabled' : ''}"></span><div><strong>${escapeHtml(r.label)}</strong><small>${r.lastError ? escapeHtml(r.lastError) : `${r.catalogHealth === 'degraded' ? 'Incomplete catalog · ' : r.health?.stale ? 'Waiting for fresh data · ' : ''}Last complete check ${r.lastSuccessAt ? escapeHtml(relativeTime(r.lastSuccessAt)) : 'never'} · next ${escapeHtml(relativeTime(r.nextCheckAt))}`}</small></div><b>${r.productCount || 0} products</b></div>`).join('')}</article>`;
     $('operationsDelivery').innerHTML = `<article class="settings-card"><span class="settings-kicker">Delivery</span><h3>Notification queue</h3><dl class="settings-details"><div><dt>Pending</dt><dd>${queue.pending}</dd></div><div><dt>Delivered</dt><dd>${queue.sent}</dd></div><div><dt>Failed</dt><dd>${queue.failed}</dd></div><div><dt>Next scheduled</dt><dd>${queue.nextDeliveryAt ? escapeHtml(relativeTime(queue.nextDeliveryAt)) : 'None'}</dd></div></dl>${failures ? `<div class="failure-list">${failures}</div>` : ''}${queue.failed ? '<p>Retry sends these alerts again. Dismiss clears the warning without sending; delivery history remains in Activity.</p>' : ''}<div class="settings-actions wrap">${queue.failed ? '<button data-retry-failed>Retry failed</button><button data-dismiss-all-failed>Dismiss all failed</button>' : ''}<button data-settings-link="notifications" data-settings-target="delivery">Delivery settings</button></div></article>`;
     $('operationsBackups').innerHTML = `<article class="settings-card"><span class="settings-kicker">Data safety</span><h3>Backups</h3><dl class="settings-details"><div><dt>Validated</dt><dd>${ops.backups.count}</dd></div><div><dt>Integrity</dt><dd>${ops.backups.integrity.ok ? 'OK' : 'Failed'}</dd></div><div><dt>Latest</dt><dd>${ops.backups.latest ? escapeHtml(relativeTime(ops.backups.latest.createdAt)) : 'None'}</dd></div></dl>${backupHistory ? `<div class="failure-list">${backupHistory}</div>` : ''}<div class="settings-actions"><button data-settings-link="data" data-settings-target="backups">Data settings</button></div></article>`;
     $('operationsGrid').innerHTML = `<article class="settings-card"><span class="settings-kicker">Storage & build</span><h3>Installation</h3><dl class="settings-details"><div><dt>Database</dt><dd>${bytes(ops.storage.databaseSize)}</dd></div><div><dt>Free space</dt><dd>${bytes(ops.storage.freeSpace)}</dd></div><div><dt>Version</dt><dd>v${escapeHtml(ops.runtime.version)}</dd></div><div><dt>Commit / image</dt><dd>${escapeHtml(ops.runtime.commit || ops.runtime.image || 'Source checkout')}</dd></div></dl></article>`;
@@ -2096,7 +2140,14 @@ async function runInstallationDiagnostics() {
 
 async function prepareUpdate() {
   const button = $('prepareUpdateBtn'); const resultEl = $('updateResult'); button.disabled = true;
-  try { const result = await api('/api/update/prepare', { method:'POST' }); resultEl.classList.remove('hidden'); resultEl.innerHTML = `<strong>Validated pre-update backup created:</strong> ${escapeHtml(result.backup.filename)}<br>Run manually: <code>${escapeHtml(result.command || result.dockerCommand)}</code><br>${escapeHtml(result.warning)}`; }
+  try {
+    const result = await api('/api/update/prepare', { method:'POST' });
+    resultEl.classList.remove('hidden');
+    const commands = [];
+    if (result.command && result.command !== result.dockerCommand) commands.push('Local installation: <code>' + escapeHtml(result.command) + '</code>');
+    if (result.dockerCommand) commands.push('Docker Compose host: <code>' + escapeHtml(result.dockerCommand) + '</code>');
+    resultEl.innerHTML = `<strong>Validated pre-update backup created:</strong> ${escapeHtml(result.backup.filename)}<br>Run the matching command manually.<br>${commands.join('<br>')}<br>${escapeHtml(result.warning)}`;
+  }
   catch (err) { resultEl.classList.remove('hidden'); resultEl.textContent = err.message; }
   finally { button.disabled = false; }
 }
@@ -2228,8 +2279,22 @@ async function importDataFile(file) {
     const summary = preview.regions.map((region) => `${region.region.toUpperCase()}: ${region.watchCount} watched, ${region.eventCount} events${region.configured ? '' : ' (not configured; skipped)'}`).join('\n');
     if (!window.confirm(`Restore this GearBeacon backup?\n\n${summary}\n\nA validated SQLite safety backup will be created first.`)) return;
     const result = await api('/api/data/import', { method: 'POST', body: JSON.stringify({ backup, passphrase }) });
-    await refresh();
-    await refreshDataInfo();
+    app.restoreEpoch++;
+    app.activityController?.abort();
+    app.activityRequest = (app.activityRequest || 0) + 1;
+    app.activityController = null;
+    app.activityQueryKey = null;
+    app.activity = {events:[], count:0, page:1, pages:1, limit:app.activity.limit, loaded:false};
+    app.selectedWatch.clear();
+    app.collectionUndos = [];
+    clearWatchImport(true);
+    for (const region of result.importedRegions) localStorage.removeItem('gearbeacon.latestEvent.' + region);
+    app.latestEventId = null;
+    app.config = result.configuration;
+    app.notificationPreferences = result.preferences;
+    renderConfiguration();
+    renderNotificationSettings();
+    await Promise.all([refresh(), refreshDataInfo(), refreshOperations(), refreshAutoBuy()]);
     toast(`Restore complete · ${result.watchCount} watched product${result.watchCount === 1 ? '' : 's'}`);
   } catch (err) { toast(`Import failed: ${err.message}`, 'error'); }
   finally { button.disabled = false; $('importFile').value = ''; }
@@ -2398,7 +2463,7 @@ async function performRefresh(background) {
     if (background && document.hidden) {
       if ('Notification' in window && Notification.permission === 'granted') {
         const events = await api('/api/events?limit=100',options);
-        if (region === app.currentRegion) maybeBrowserNotify(events.events || []);
+        if (region === app.currentRegion && revision === app.dataRevision) maybeBrowserNotify(events.events || []);
       }
       return;
     }
@@ -2416,9 +2481,9 @@ async function performRefresh(background) {
     app.products = (products.products || []).filter((product) => !product.variantId || product.watched);
     app.collections = products.collections || []; updateWatchAlertSummaries(products); app.watchOverview=products.overview || null;
     if (!background || !$('collectionDialog').classList.contains('hidden')) renderCollections();
+    renderStatus();
     maybeBrowserNotify(events.events || []);
     app.events = events.events || [];
-    renderStatus();
     if (!background || ['watchlist','browse'].includes(app.activeTab) || !$('collectionDialog').classList.contains('hidden')) renderProducts();
     if (!background || app.activeTab === 'settings') { renderSettings(false); renderEmailPreviewProducts(); }
     updateProductFreshness();
@@ -2429,7 +2494,7 @@ async function performRefresh(background) {
   } catch (err) {
     if (region !== app.currentRegion || revision !== app.dataRevision || background && document.hidden) return;
     if (/Region must be one of/i.test(err.message) && app.currentRegion) {
-      app.currentRegion = null;
+      clearRegionState(null);
       localStorage.removeItem('gearbeacon.region');
       refreshAgain = true;
       return;
@@ -2443,14 +2508,17 @@ async function performRefresh(background) {
 }
 
 async function toggleWatch(slug) {
+  const region = app.currentRegion;
   const product = app.products.find((p) => p.slug === slug) || (app.currentProductDetails?.product.slug === slug ? app.currentProductDetails.product : null);
   if (!product) return;
   try {
     if (product.watched) {
       await api(`/api/watch/${encodeURIComponent(slug)}`, { method:'DELETE' });
+      if (region !== app.currentRegion) return;
       product.watched = false; product.watchRule = null; app.selectedWatch.delete(slug);
     } else {
       const result = await api('/api/watch', { method:'POST', body:JSON.stringify({ slug }) });
+      if (region !== app.currentRegion) return;
       Object.assign(product, result.product || {}, { watched:true });
       if (!app.products.some((item) => item.slug === slug)) app.products.push(product);
     }
@@ -3094,9 +3162,7 @@ document.addEventListener('submit', event => {
 });
 
 async function openCollection(id, region) {
-  if (region && region !== app.currentRegion) {
-    app.currentRegion = region; localStorage.setItem('gearbeacon.region', region); await refresh();
-  }
+  if (region && !await switchStoreRegion(region)) return;
   if (!app.collections.some((collection) => collection.id === id)) { toast('This collection is no longer available.', 'error'); return; }
   closeActivityDialog(); activateTab('watchlist'); resetWatchFilters();
   app.pendingWatchCollection=id; renderProducts(true); persistUiState(); $('watchCollection').focus();
@@ -3120,6 +3186,7 @@ async function markPurchased(slug) {
 }
 
 async function bulkWatchAction(action) {
+  const region = app.currentRegion;
   const slugs = [...app.selectedWatch];
   if (!slugs.length) return;
   if (action === 'remove' && !window.confirm(`Remove ${slugs.length} selected product${slugs.length === 1 ? '' : 's'} from the watchlist?`)) return;
@@ -3127,9 +3194,12 @@ async function bulkWatchAction(action) {
   buttons.forEach((button) => { button.disabled = true; });
   try {
     const result = await api('/api/watch/bulk', { method:'POST', body:JSON.stringify({ action, slugs, minutes:Number($('bulkPauseDuration').value) }) });
+    if (region !== app.currentRegion) return;
     if (action === 'remove') for (const product of app.products.filter((item) => slugs.includes(item.slug))) { product.watched = false; product.watchRule = null; }
     else for (const changed of result.products || []) { const product = app.products.find((item) => item.slug === changed.slug); if (product) Object.assign(product, changed); }
-    const workspace=await api('/api/collections'); app.collections=workspace.collections; updateWatchAlertSummaries(workspace); app.watchOverview=workspace.overview;
+    const workspace=await api('/api/collections');
+    if (region !== app.currentRegion) return;
+    app.collections=workspace.collections; updateWatchAlertSummaries(workspace); app.watchOverview=workspace.overview;
     app.selectedWatch.clear(); renderProducts(true); toast(`${result.affected} product${result.affected === 1 ? '' : 's'} ${action === 'pause' ? 'paused' : action === 'resume' ? 'resumed' : 'removed'}`);
   } catch (err) { toast(err.message, 'error'); }
   finally { buttons.forEach((button) => { button.disabled = false; }); }
@@ -3497,7 +3567,12 @@ document.addEventListener('keydown', (event) => {
 $('checkBtn').addEventListener('click', async () => {
   $('checkBtn').disabled = true;
   $('checkBtn').textContent = 'Checking…';
-  try { await api('/api/check', { method:'POST' }); await refresh(); toast('Store check complete'); }
+  try {
+    const check = await api('/api/check', { method:'POST' });
+    await refresh();
+    if (check.catalogHealth === 'degraded') toast('Incomplete catalog. Last confirmed inventory kept.', 'error');
+    else toast(check.skipped ? 'Check already in progress' : 'Store check complete');
+  }
   catch (err) { toast(err.message, 'error'); }
   finally { $('checkBtn').disabled = false; $('checkBtn').textContent = 'Check now'; }
 });
@@ -3580,12 +3655,11 @@ $('passwordForm').addEventListener('submit', updateOwnerPassword);
 $('authForm').addEventListener('submit', submitAuth);
 $('logoutBtn').addEventListener('click', logout);
 $('regionPicker').addEventListener('change', async () => {
-  app.currentRegion = $('regionPicker').value;
-  app.latestEventId = null;
-  app.selectedWatch.clear(); app.browseVisibleCount = 48; app.watchRenderKey = ''; app.browseRenderKey = '';
-  clearWatchImport(true);
-  localStorage.setItem('gearbeacon.region', app.currentRegion);
-  await refresh();
+  const region = $('regionPicker').value;
+  if (!await switchStoreRegion(region)) {
+    $('regionPicker').value = app.currentRegion;
+    return;
+  }
   toast(`Switched to ${$('regionPicker').selectedOptions[0].textContent}`);
 });
 

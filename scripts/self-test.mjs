@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chmod, mkdtemp, mkdir, readFile, lstat, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, lstat, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -268,7 +268,7 @@ try {
     GEARBEACON_WEBHOOK_HMAC_SECRET: webhookHmacSecret,
   });
   const status = await waitFor('/api/status?region=us');
-  if (status.version !== '1.4.2') throw new Error(`Unexpected app version: ${status.version}`);
+  if (status.version !== '1.4.3') throw new Error(`Unexpected app version: ${status.version}`);
   if (status.storage?.engine !== 'SQLite' || status.storage?.schemaVersion !== 15) throw new Error('SQLite schema v15 was not initialized.');
   if (status.deployment?.mode !== 'local' || status.deployment?.bindHost !== '127.0.0.1' || status.deployment?.authenticationRequired) throw new Error('Safe local access defaults are wrong.');
   if (status.privacy?.telemetry !== false || status.privacy?.publicCloudRequired !== false) throw new Error('Privacy status is wrong.');
@@ -532,7 +532,7 @@ try {
     emailDetailLevel:'detailed', emailTheme:'dark', emailSubjectPrefix:'[GB Test]', emailDigestMaxItems:3,
     emailEmbedImages:true, emailExplainReason:true, emailPriceCalculations:true,
   }, secrets:{ secondaryBackupPassphrase:'v19 secondary recovery passphrase' } }) });
-  if (schedulingSave.config.notificationTimeZone !== 'UTC' || schedulingSave.config.notificationCooldownMinutes !== 7 || schedulingSave.config.historyRetentionDays !== 400 || schedulingSave.config.eventRetentionDays !== 730 || schedulingSave.config.secondaryBackupDir !== secondaryData || !schedulingSave.config.secondaryEncryptedExports || !schedulingSave.secretsConfigured.secondaryBackupPassphrase || !schedulingSave.config.operationalAlerts.lowDiskSpace || schedulingSave.config.emailDetailLevel !== 'detailed' || schedulingSave.config.emailDigestMaxItems !== 3 || schedulingSave.config.emailSubjectPrefix !== '[GB Test]') throw new Error('v1.4.2 delivery, email, recovery, or retention settings did not save.');
+  if (schedulingSave.config.notificationTimeZone !== 'UTC' || schedulingSave.config.notificationCooldownMinutes !== 7 || schedulingSave.config.historyRetentionDays !== 400 || schedulingSave.config.eventRetentionDays !== 730 || schedulingSave.config.secondaryBackupDir !== secondaryData || !schedulingSave.config.secondaryEncryptedExports || !schedulingSave.secretsConfigured.secondaryBackupPassphrase || !schedulingSave.config.operationalAlerts.lowDiskSpace || schedulingSave.config.emailDetailLevel !== 'detailed' || schedulingSave.config.emailDigestMaxItems !== 3 || schedulingSave.config.emailSubjectPrefix !== '[GB Test]') throw new Error('v1.4.3 delivery, email, recovery, or retention settings did not save.');
   await fetchJson('/api/config/validate', { method:'POST', body:JSON.stringify({ ...schedulingSave.config, emailSubjectPrefix:'[GearBeacon]\r\nBcc: attacker@example.test' }) }, 400);
   const deliveryPreview = await request('/api/notifications/preview?region=us&slug=u7-pro-xgs&eventType=restock');
   if (deliveryPreview.decision?.allowed !== true || deliveryPreview.delivery?.mode !== 'immediate-restock' || deliveryPreview.delivery?.timeZone !== 'UTC' || !deliveryPreview.copy?.title || !/^\[GB Test\]/.test(deliveryPreview.email?.subject || '') || !/Why you received this/i.test(deliveryPreview.email?.text || '')) throw new Error('Notification delivery or email preview did not honor saved settings.');
@@ -608,18 +608,30 @@ try {
   if (!persistedPreferences.preferences.soldOut || !persistedPreferences.preferences.newProduct || !persistedPreferences.preferences.allActivity) throw new Error('Notification preferences did not survive restart.');
   const persistedConfig = await request('/api/config');
   if (persistedConfig.config.notificationTimeZone !== 'UTC' || persistedConfig.config.historyRetentionDays !== 400 || persistedConfig.config.eventRetentionDays !== 730 || persistedConfig.config.secondaryBackupDir !== secondaryData || !persistedConfig.secretsConfigured.secondaryBackupPassphrase) throw new Error('Delivery, activity, or recovery configuration did not survive restart.');
-  const beforeUpgrade = (await request('/api/data/info?region=us')).backup.count;
+  const backupDir = join(localData,'mock-backups');
+  const beforeUpgrade = (await readdir(backupDir)).filter(name=>name.endsWith('.sqlite3'));
   await stopServer();
 
   downgradeDatabaseForUpgradeTest(join(localData, 'gearbeacon.mock.sqlite3'), '0.1.5', 4);
   startServer(8899, localData);
   await waitFor('/api/status?region=us');
   const afterUpgrade = await request('/api/data/info?region=us');
-  if (afterUpgrade.backup.count <= beforeUpgrade || afterUpgrade.schemaVersion !== 15) throw new Error('Automatic v0.1.5 pre-update backup or schema migration failed.');
+  // Schema 4 has no backup log. Unattributed files must survive on disk,
+  // while only the migration snapshot is eligible for automatic selection.
+  const afterFiles=(await readdir(backupDir)).filter(name=>name.endsWith('.sqlite3'));
+  const migrationCopy=afterUpgrade.backup.latest?.name;
+  if (afterFiles.length !== beforeUpgrade.length+1 || beforeUpgrade.some(name=>!afterFiles.includes(name))
+      || afterUpgrade.backup.count !== 1 || !migrationCopy?.startsWith('pre-update-0.1.5-to-1.4.3-')
+      || beforeUpgrade.includes(migrationCopy) || afterUpgrade.schemaVersion !== 15) throw new Error('Automatic v0.1.5 pre-update backup or schema migration failed.');
+  const safetyDb=new DatabaseSync(join(backupDir,migrationCopy),{readOnly:true});
+  try {
+    if (safetyDb.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok'
+        || safetyDb.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version !== 4) throw new Error('Expected an intact pre-migration copy.');
+  } finally { safetyDb.close(); }
   const migratedDb = new DatabaseSync(join(localData, 'gearbeacon.mock.sqlite3'));
   const migratedPushTable = migratedDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='push_tokens'").get();
   migratedDb.close();
-  if (migratedPushTable) throw new Error('Obsolete push storage returned during the v0.1.5 to v1.4.2 migration.');
+  if (migratedPushTable) throw new Error('Obsolete push storage returned during the v0.1.5 to v1.4.3 migration.');
   const updates = await request('/api/update/check?region=us');
   const installedVersion = (await request('/healthz')).packageVersion;
   if (updates.currentVersion !== installedVersion || updates.latestVersion !== installedVersion || updates.updateAvailable || updates.verified) throw new Error('Disabled update checks did not preserve the installed package version and unverified state.');
@@ -635,7 +647,7 @@ try {
     startServer(8899, localData);
     await waitFor('/api/status?region=us');
     const migrated = await request('/api/data/info?region=us');
-    if (migrated.schemaVersion !== 15 || migrated.backup.count < 1) throw new Error(`Automatic v${historical.version} to v1.4.2 migration failed.`);
+    if (migrated.schemaVersion !== 15 || migrated.backup.count < 1) throw new Error(`Automatic v${historical.version} to v1.4.3 migration failed.`);
     const migratedCheck = await request('/api/check?region=us', { method:'POST', body:'{}' });
     if (!migratedCheck.ok) throw new Error(`v${historical.version} monitoring did not work after migration.`);
     const migratedWatch = await request('/api/watchlist?region=us');
@@ -728,7 +740,7 @@ try {
   await fetchJson('/api/status', { headers:{ Cookie:proxyCookie, 'X-Forwarded-Host':'attacker.invalid' } }, 421);
   await fetchJson('/api/status', { headers:{ Cookie:proxyCookie, 'X-Forwarded-Host':'gearbeacon.test, attacker.invalid' } }, 421);
 
-  console.log('\nSELF-TEST PASSED: v1.4.2 confirmed transitions + searchable/exportable activity + secondary recovery/restore tests + diagnostics/support bundle + watch intelligence + notifications + private self-hosting security all work.');
+  console.log('\nSELF-TEST PASSED: v1.4.3 confirmed transitions + searchable/exportable activity + secondary recovery/restore tests + diagnostics/support bundle + watch intelligence + notifications + private self-hosting security all work.');
 } finally {
   await stopServer();
   await new Promise((resolve) => smtpServer.close(resolve));
