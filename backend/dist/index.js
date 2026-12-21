@@ -1,5 +1,5 @@
 "use strict";
-// GearBeacon v1.4.4 backend
+// GearBeacon v1.4.5 backend
 // Private, owner-operated stock monitoring for local and self-hosted installs.
 // @ts-nocheck
 const http = require('node:http');
@@ -21,7 +21,7 @@ const { validateBackupShape } = require('./recovery');
 const { createOwnerSecurity } = require('./security');
 const { secureDataDirectory, loadProtectedKey } = require('./key-protection');
 const { notificationFetch, normalizePrivateHosts, fetchWithTimeout } = require('./outbound');
-const APP_VERSION = '1.4.4';
+const APP_VERSION = '1.4.5';
 const DATABASE_SCHEMA_VERSION = 15;
 const STORE_BASE = 'https://store.ui.com';
 const REGIONS = {
@@ -1096,11 +1096,20 @@ function runMigrations() {
 function backfillEventColumns() {
     if (!tableExists('events') || !db.prepare("SELECT name FROM pragma_table_info('events') WHERE name='type'").get())
         return;
-    const update = db.prepare('UPDATE events SET type=?,slug=?,name=?,alert_kind=? WHERE id=?');
-    for (const row of db.prepare("SELECT id,data_json FROM events WHERE type IS NULL OR slug IS NULL OR name IS NULL").all()) {
-        const event = safeJsonParse(row.data_json, {});
-        update.run(event.type || null, event.slug || null, event.name || null, event.alertKind || event.type || null, row.id);
-    }
+    // Some events legitimately have no slug or display name. Only repair
+    // missing values actually present in the snapshot, in one atomic write.
+    db.exec(`UPDATE events SET
+      type = COALESCE(type, NULLIF(json_extract(data_json,'$.type'),'')),
+      slug = COALESCE(slug, NULLIF(json_extract(data_json,'$.slug'),'')),
+      name = COALESCE(name, NULLIF(json_extract(data_json,'$.name'),'')),
+      alert_kind = COALESCE(alert_kind, NULLIF(json_extract(data_json,'$.alertKind'),''), type, NULLIF(json_extract(data_json,'$.type'),''))
+    WHERE (type IS NULL OR slug IS NULL OR name IS NULL OR alert_kind IS NULL)
+      AND CASE WHEN json_valid(data_json) THEN
+           (type IS NULL AND NULLIF(json_extract(data_json,'$.type'),'') IS NOT NULL)
+        OR (slug IS NULL AND NULLIF(json_extract(data_json,'$.slug'),'') IS NOT NULL)
+        OR (name IS NULL AND NULLIF(json_extract(data_json,'$.name'),'') IS NOT NULL)
+        OR (alert_kind IS NULL AND COALESCE(NULLIF(json_extract(data_json,'$.alertKind'),''),type,NULLIF(json_extract(data_json,'$.type'),'')) IS NOT NULL)
+      END`);
 }
 function writeAppLog(level, source, message, detail = null) {
     const normalizedLevel = ['debug', 'info', 'warn', 'error'].includes(level) ? level : 'info';

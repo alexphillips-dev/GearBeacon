@@ -157,7 +157,7 @@ await Promise.all([mkdir(dataDir), mkdir(secondaryDir)]);
 try {
   await startServer();
   let status = await fetchJson('/api/status');
-  assert(status.version === '1.4.4' && status.productCount === 6, 'Fault suite did not start on the v1.4.4 six-product baseline.');
+  assert(status.version === '1.4.5' && status.productCount === 6, 'Fault suite did not start on the v1.4.5 six-product baseline.');
 
   // Watch writes are already committed before the response. An unrelated SQLite
   // writer must not trigger a delayed whole-state save that crashes the server.
@@ -173,7 +173,7 @@ try {
   try {
     assert(Boolean(durableWatch.prepare("SELECT 1 FROM watchlist WHERE region='us' AND slug='uvc-ai-turret'").get()), 'The watch was not committed before the API response.');
   } finally { durableWatch.close(); }
-  assert((await fetchJson('/api/status')).version === '1.4.4', 'Server did not recover after an unrelated SQLite writer released its lock.');
+  assert((await fetchJson('/api/status')).version === '1.4.5', 'Server did not recover after an unrelated SQLite writer released its lock.');
   await fetchJson('/api/watch/uvc-ai-turret', { method:'DELETE' });
 
   // 429 handling must preserve state and never schedule before Retry-After.

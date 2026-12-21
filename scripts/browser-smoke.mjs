@@ -199,8 +199,8 @@ try {
   await assertAccessible('Owner setup screen');
   await evaluate(`(() => {
     document.getElementById('setupToken').value = 'v19-browser-setup-token';
-    document.getElementById('authPassword').value = 'v1.4.4 browser owner password';
-    document.getElementById('authPasswordConfirm').value = 'v1.4.4 browser owner password';
+    document.getElementById('authPassword').value = 'v1.4.5 browser owner password';
+    document.getElementById('authPasswordConfirm').value = 'v1.4.5 browser owner password';
     document.getElementById('authForm').requestSubmit();
   })()`);
   await waitForBrowser("!document.getElementById('appShell').classList.contains('hidden') && app.products.length >= 5", 'Authenticated dashboard did not load');
@@ -666,7 +666,7 @@ try {
   await evaluate("document.getElementById('closeProductDialog').click(); document.querySelector('[data-tab=\"settings\"]').click(); document.getElementById('settingsTabData').click()");
   await waitForBrowser("!document.getElementById('settingsPanelData').hidden && document.getElementById('settingsPanelNotifications').hidden", 'Data settings tab failed');
   const recoverySettings = await evaluate("({ activityRetention:document.getElementById('configEventRetention').value, secondaryDirectory:document.getElementById('configSecondaryBackupDir').value, encrypted:document.getElementById('configSecondaryEncrypted').checked, hasPrimaryTest:Boolean(document.getElementById('testPrimaryBackup')), hasSecondaryTest:Boolean(document.getElementById('testSecondaryBackup')) })");
-  assert(recoverySettings.activityRetention === '365' && recoverySettings.secondaryDirectory === '' && !recoverySettings.encrypted && recoverySettings.hasPrimaryTest && recoverySettings.hasSecondaryTest, `v1.4.4 recovery settings are incomplete: ${JSON.stringify(recoverySettings)}`);
+  assert(recoverySettings.activityRetention === '365' && recoverySettings.secondaryDirectory === '' && !recoverySettings.encrypted && recoverySettings.hasPrimaryTest && recoverySettings.hasSecondaryTest, `v1.4.5 recovery settings are incomplete: ${JSON.stringify(recoverySettings)}`);
   const restoredForm=await evaluate(`(async()=>{
     const snapshot=await api('/api/data/export');
     const expected=app.config.config.pollSeconds;
@@ -748,7 +748,7 @@ try {
 
   await evaluate("document.getElementById('logoutBtn').click()");
   await waitForBrowser("!document.getElementById('authGate').classList.contains('hidden')", 'Browser logout did not return to the owner gate');
-  await evaluate("(() => { document.getElementById('authPassword').value='v1.4.4 browser owner password'; document.getElementById('authForm').requestSubmit(); })()");
+  await evaluate("(() => { document.getElementById('authPassword').value='v1.4.5 browser owner password'; document.getElementById('authForm').requestSubmit(); })()");
   await waitForBrowser("!document.getElementById('appShell').classList.contains('hidden') && app.auth.authenticated", 'Browser login after logout failed');
   await evaluate("document.querySelector('[data-tab=\"settings\"]').click(); document.getElementById('settingsTabSecurity').click()");
   await evaluate("document.querySelector('[data-settings-subtab=\"security/sessions\"]').click()");
@@ -1287,12 +1287,19 @@ try {
   // Paginate more than 100 real API entries in the isolated browser fixture.
   await evaluate(`(async () => {
     const backup = await api('/api/data/export');
+    // Activity defaults to all stores. On slower runners Canada may have
+    // already polled the shared mock product overrides. Control both histories
+    // and let the live-arrival tests explicitly advance the catalog.
+    backup.settings.app_config=JSON.stringify({...JSON.parse(backup.settings.app_config),pollSeconds:86400});
+    backup.regions.ca.events=[];
     backup.regions.us.events = Array.from({ length:115 }, (_, index) => ({
       id:'pagination-' + index, region:'us', type:'restock', alertKind:'restock',
       slug:'pagination-product-' + index, name:'Pagination fixture ' + index,
       detectedAt:new Date(Date.now() - index * 1000).toISOString(), status:'Available', watchedAtDetection:false
     }));
     await api('/api/data/import', { method:'POST', body:JSON.stringify({ backup }) });
+    const page=await api('/api/activity?scope=all&limit=20');
+    if (page.count!==115 || page.events.length!==20) throw Error('Unexpected pagination fixture size: '+page.count);
     activateTab('activity'); resetActivityFilters();
   })()`);
   await waitForBrowser("app.activity.count === 115 && app.activity.limit === 20 && document.querySelectorAll('#activityList .event').length === 20", 'Default Activity page did not show only the first 20 entries');

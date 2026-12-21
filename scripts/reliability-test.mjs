@@ -204,7 +204,21 @@ try {
   const result=await request('/api/data/import',{backup});
   assert.equal(result.eventCount,events+backup.regions.ca.events.length);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM product_observations WHERE region='us'").get().n,history);
+  await stop();
+  // Simulate one recoverable legacy field alongside valid unnamed events.
+  // Count actual writes so performance regressions fail even on fast disks.
+  db.exec(`UPDATE events SET type=NULL,name='Preserved' WHERE id='history-1';
+    CREATE TABLE fixture_event_updates (id TEXT);
+    CREATE TRIGGER count_fixture_updates AFTER UPDATE ON events
+      WHEN NEW.id IN ('history-1','history-2')
+      BEGIN INSERT INTO fixture_event_updates VALUES(NEW.id); END;`);
+  await start(true);
+  const repaired=()=>db.prepare('SELECT id FROM fixture_event_updates').all().map(row=>row.id);
+  assert.deepEqual(repaired(),['history-1'],'Only recoverable missing event fields should be written');
+  const event=db.prepare("SELECT type,name FROM events WHERE id='history-1'").get();
+  assert.equal(event.type,'restock');assert.equal(event.name,'Preserved');
   await stop();await start(true);
+  assert.deepEqual(repaired(),['history-1'],'Unchanged history was rewritten on a second startup');
   assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE region='us' AND id LIKE 'history-%'").get().n,100001);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM product_observations WHERE region='us' AND change_type='fixture'").get().n,100001);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');

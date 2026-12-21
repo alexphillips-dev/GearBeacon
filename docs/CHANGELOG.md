@@ -2,7 +2,13 @@
 
 The `0.1.x` series records GearBeacon's private pre-1.0 development milestones. The first release promoted to `main` is v1.0.0.
 
-## v1.4.4 — Stable release with container updates
+## v1.4.5 — Reliable startup after large restores
+
+- Includes all v1.4.3 and v1.4.4 development changes since v1.4.2.
+- Startup fills missing Activity fields in one database operation. It preserves existing values and skips entries without recoverable details so large histories no longer trigger repeated writes.
+- The browser pagination test resets both Store histories so scheduled mock checks cannot change the expected page count.
+
+## v1.4.4 — Container updates (development)
 
 - Includes all v1.4.3 development changes below since the last stable release, v1.4.2.
 - Docker builds now update the Alpine BusyBox, shell and SSL client packages. The build contract checks that all three stay on the upgrade list.
